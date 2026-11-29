@@ -9,11 +9,13 @@ and Google OAuth 2.0.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import logging
 import math
 import os
+import re
 import time
 import weakref
 from collections import defaultdict
@@ -750,19 +752,23 @@ mcp = FastMCP(
 
 
 def _get_verified_token() -> str:
-    """Return the upstream Google OAuth access token, enforcing ALLOWED_EMAIL if set."""
+    """Return the upstream Google OAuth access token, enforcing ALLOWED_EMAIL (fail-closed)."""
     access_token = get_access_token()
     if access_token is None or not access_token.token:
         raise PermissionError("No authenticated Google OAuth token available.")
 
     allowed_email = os.environ.get("ALLOWED_EMAIL", "").strip().lower()
-    if allowed_email:
-        claims = access_token.claims or {}
-        user_email = str(claims.get("email", "")).strip().lower()
-        if not user_email or user_email != allowed_email:
-            raise PermissionError(
-                f"Access denied for '{user_email or 'unknown'}'. This personal bridge is restricted."
-            )
+    if not allowed_email:
+        logger.error("ALLOWED_EMAIL is not configured; denying access (fail-closed).")
+        raise PermissionError(
+            "Server access denied: ALLOWED_EMAIL is not configured."
+        )
+    claims = access_token.claims or {}
+    user_email = str(claims.get("email", "")).strip().lower()
+    if not user_email or user_email != allowed_email:
+        raise PermissionError(
+            f"Access denied for '{user_email or 'unknown'}'. This personal bridge is restricted."
+        )
 
     return access_token.token
 
@@ -821,6 +827,17 @@ def _iso_to_local_date(ts: str) -> str:
         return ts[:10] if len(ts) >= 10 else "unknown"
 
 
+_DATA_TYPE_RE = re.compile(r"[a-z0-9-]+")
+
+
+def _validate_data_type(data_type: str) -> str:
+    if not isinstance(data_type, str) or not _DATA_TYPE_RE.fullmatch(data_type):
+        raise ValueError(
+            f"Invalid data_type '{data_type}': must contain only lowercase letters, digits, and hyphens."
+        )
+    return data_type
+
+
 async def _fetch_data_points(
     data_type: str,
     filter_expr: str | None = None,
@@ -828,6 +845,7 @@ async def _fetch_data_points(
     max_pages: int = 2,
 ) -> list[dict[str, Any]]:
     """Query Google Health API v4 dataPoints with bounded pagination."""
+    _validate_data_type(data_type)
     token = _get_verified_token()
     url = f"{HEALTH_API_BASE}/users/me/dataTypes/{data_type}/dataPoints"
     headers = {"Authorization": f"Bearer {token}"}
@@ -873,6 +891,7 @@ async def _rollup_data_points(
     window_size: str = "86400s",
 ) -> list[dict[str, Any]]:
     """Query Google Health API v4 dataPoints:rollUp, chunking into <=14-day windows."""
+    _validate_data_type(data_type)
     token = _get_verified_token()
     url = f"{HEALTH_API_BASE}/users/me/dataTypes/{data_type}/dataPoints:rollUp"
     headers = {
@@ -1357,7 +1376,8 @@ async def get_recovery_vitals(
         flt = f'{prefix}.date >= "{start}" AND {prefix}.date < "{end_exclusive}"'
         try:
             return await _fetch_data_points(dt, filter_expr=flt, page_size=100, max_pages=1)
-        except Exception:
+        except Exception as exc:
+            logger.warning("get_recovery_vitals _safe_daily(%s) failed: %s", dt, exc)
             return []
 
     rhr_pts, resp_pts, spo2_pts, hrv_pts = await asyncio.gather(
@@ -1437,7 +1457,8 @@ async def get_daily_energy(
             return await _fetch_data_points(
                 "active-zone-minutes", filter_expr=flt, page_size=2000, max_pages=2
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("get_daily_energy _safe_azm failed: %s", exc)
             return []
 
     async def _safe_active() -> list[dict[str, Any]]:
@@ -1449,7 +1470,8 @@ async def get_daily_energy(
             return await _fetch_data_points(
                 "active-minutes", filter_expr=flt, page_size=2000, max_pages=2
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("get_daily_energy _safe_active failed: %s", exc)
             return []
 
     cal_rollups, azm_pts, active_pts = await asyncio.gather(
@@ -1516,7 +1538,8 @@ async def get_body_composition(
     async def _safe_bf() -> list[dict[str, Any]]:
         try:
             return await _fetch_data_points("body-fat", filter_expr=bf_flt, page_size=200, max_pages=1)
-        except Exception:
+        except Exception as exc:
+            logger.warning("get_body_composition _safe_bf failed: %s", exc)
             return []
 
     weight_pts, bf_pts = await asyncio.gather(
@@ -1767,34 +1790,39 @@ async def get_daily_cut_summary(
     async def _safe_checkins() -> dict[str, Any]:
         try:
             return await checkins_fn(start_date=start_45d, end_date=end, limit=50)
-        except Exception:
+        except Exception as exc:
+            logger.warning("get_daily_cut_summary _safe_checkins failed: %s", exc)
             return {"checkins": []}
 
     async def _safe_sleep() -> dict[str, Any]:
         try:
             return await sleep_fn(start_date=start, end_date=end)
-        except Exception:
-            return {"sleep_sessions": []}
+        except Exception as exc:
+            logger.warning("get_daily_cut_summary _safe_sleep failed: %s", exc)
+            return {"sessions": []}
 
     async def _safe_glucose() -> dict[str, Any]:
         try:
             glucose_fn = getattr(get_glucose, "fn", get_glucose)
             return await glucose_fn(start_date=start, end_date=end, include_meal_spikes=False)
-        except Exception:
+        except Exception as exc:
+            logger.warning("get_daily_cut_summary _safe_glucose failed: %s", exc)
             return {}
 
     async def _safe_supplements() -> dict[str, Any]:
         try:
             supp_fn = getattr(get_supplement_med_logs, "fn", get_supplement_med_logs)
             return await supp_fn(start_date=start, end_date=end, limit=100)
-        except Exception:
+        except Exception as exc:
+            logger.warning("get_daily_cut_summary _safe_supplements failed: %s", exc)
             return {"logs": []}
 
     async def _safe_streaks() -> dict[str, Any]:
         try:
             s_doc, s_ov = await _evaluate_and_sync_streaks(include_google_health=True)
             return _compact_streaks_summary(s_doc, s_ov)
-        except Exception:
+        except Exception as exc:
+            logger.warning("get_daily_cut_summary _safe_streaks failed: %s", exc)
             return {}
 
     energy_res, meals_res, hydration_res, body_res, recovery_res, checkins_res, sleep_res, glucose_res, supp_res, streaks_compact = (
@@ -1820,7 +1848,7 @@ async def get_daily_cut_summary(
 
     # Aggregate meals per day with exact-duplicate filtering
     meal_agg: dict[str, dict[str, float]] = defaultdict(
-        lambda: {"kcal": 0.0, "protein_g": 0.0, "carbs_g": 0.0, "fat_g": 0.0, "count": 0}
+        lambda: {"kcal": 0.0, "protein_g": 0.0, "carbs_g": 0.0, "fat_g": 0.0, "fiber_g": 0.0, "count": 0}
     )
     seen_meals: set[tuple[str, str, int, str]] = set()
     duplicate_meals_filtered = 0
@@ -1842,9 +1870,18 @@ async def get_daily_cut_summary(
         meal_agg[day]["kcal"] += kcal_val
         meal_agg[day]["carbs_g"] += float(nl.get("totalCarbohydrate", {}).get("grams") or 0)
         meal_agg[day]["fat_g"] += float(nl.get("totalFat", {}).get("grams") or 0)
+        fiber_val = float(
+            (nl.get("totalFiber") or {}).get("grams")
+            or (nl.get("dietaryFiber") or {}).get("grams")
+            or 0
+        )
         for n in nl.get("nutrients", []):
-            if str(n.get("nutrient", "")).upper() == "PROTEIN":
+            nut_name = str(n.get("nutrient", "")).upper()
+            if nut_name == "PROTEIN":
                 meal_agg[day]["protein_g"] += float(n.get("quantity", {}).get("grams") or 0)
+            elif fiber_val == 0 and nut_name in ("DIETARY_FIBER", "TOTAL_FIBER", "FIBER"):
+                fiber_val += float(n.get("quantity", {}).get("grams") or 0)
+        meal_agg[day]["fiber_g"] += fiber_val
         meal_agg[day]["count"] += 1
 
     for day, m in meal_agg.items():
@@ -1852,6 +1889,7 @@ async def get_daily_cut_summary(
         by_day[day]["protein_g"] = round(m["protein_g"], 1)
         by_day[day]["carbs_g"] = round(m["carbs_g"], 1)
         by_day[day]["fat_g"] = round(m["fat_g"], 1)
+        by_day[day]["fiber_g"] = round(m["fiber_g"], 1)
         by_day[day]["meal_count"] = int(m["count"])
 
     for day, h in hydration_res.get("daily_totals", {}).items():
@@ -1897,7 +1935,7 @@ async def get_daily_cut_summary(
     for day, d in by_day.items():
         intake = float(d.get("intake_kcal") or 0)
         mcount = int(d.get("meal_count") or 0)
-        is_complete = (day < today_local) and (intake >= 800.0 or mcount >= 2)
+        is_complete = (day < today_local) and (intake >= 1000.0 or (mcount >= 2 and intake >= 600.0))
         d["is_complete_day"] = is_complete
         if "tdee_kcal" in d and "intake_kcal" in d:
             if is_complete:
@@ -1920,7 +1958,7 @@ async def get_daily_cut_summary(
 
     # 7D sleep debt vs 7.5h target
     sleep_by_day: dict[str, float] = defaultdict(float)
-    for sp in sleep_res.get("sleep_sessions", []):
+    for sp in sleep_res.get("sessions", []):
         sl = sp.get("sleep") or sp
         dur_ms = 0.0
         for st in (sl.get("stages") or []):
@@ -2175,7 +2213,11 @@ async def get_strength_logs(
             w_val = float(s.get("weight_lbs") or 0)
             r_val = int(s.get("reps") or 0)
             if w_val > 0 and r_val > 0:
-                e1rm = round(w_val * (1.0 + r_val / 30.0), 1)
+                if r_val == 1:
+                    e1rm = round(w_val, 1)
+                else:
+                    eff_reps = min(r_val, 12)
+                    e1rm = round(w_val * (1.0 + eff_reps / 30.0), 1)
                 agg["top_e1rm_lbs"] = max(agg["top_e1rm_lbs"], e1rm)
 
     return {
@@ -2522,6 +2564,7 @@ async def query_health_data_type(
     Note: data_type uses hyphens (e.g., 'daily-resting-heart-rate', 'weight'),
     while filter_expr field prefixes use underscores (e.g., 'daily_resting_heart_rate.date >= "2026-11-01"').
     """
+    _validate_data_type(data_type)
     points = await _fetch_data_points(
         data_type=data_type,
         filter_expr=filter_expr,
@@ -2545,18 +2588,61 @@ def _mg_to_mmol(mg_dl: float) -> float:
     return round(float(mg_dl) / 18.0182, 2)
 
 
-def _parse_llu_timestamp(raw: str | None) -> datetime | None:
+def _get_llu_fernet() -> Fernet | None:
+    signing_key = os.environ.get("JWT_SIGNING_KEY", "").strip()
+    if not signing_key:
+        return None
+    key_bytes = base64.urlsafe_b64encode(
+        hashlib.sha256(f"llu-session-token:{signing_key}".encode("utf-8")).digest()
+    )
+    return Fernet(key_bytes)
+
+
+def _encrypt_llu_token(token: str) -> tuple[str, bool]:
+    f = _get_llu_fernet()
+    if f is None:
+        return token, False
+    return f.encrypt(token.encode("utf-8")).decode("utf-8"), True
+
+
+def _decrypt_llu_token(stored_token: str, encrypted: bool | None = None) -> str:
+    if not stored_token:
+        return ""
+    f = _get_llu_fernet()
+    if f is None or encrypted is False:
+        return stored_token
+    try:
+        return f.decrypt(stored_token.encode("utf-8")).decode("utf-8")
+    except Exception:
+        # Backward-compatible read of existing plaintext token
+        return stored_token
+
+
+def _check_llu_status(payload: dict[str, Any], endpoint: str) -> None:
+    if not isinstance(payload, dict) or payload.get("status") != 0:
+        status_val = payload.get("status") if isinstance(payload, dict) else None
+        raise RuntimeError(
+            f"LibreLinkUp {endpoint} failed with non-zero status={status_val}."
+        )
+
+
+def _parse_llu_timestamp(raw: str | None, default_tz: Any = timezone.utc) -> datetime | None:
     if not raw:
         return None
     s = str(raw).strip()
     for fmt in ("%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ"):
         try:
-            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(s, fmt)
+            if fmt.endswith("Z"):
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.replace(tzinfo=default_tz).astimezone(timezone.utc)
         except ValueError:
             continue
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=default_tz).astimezone(timezone.utc)
     except Exception:
         return None
 
@@ -2565,9 +2651,10 @@ def _compute_glucose_day_stats(points_map: dict[str, dict[str, Any]]) -> dict[st
     if not points_map:
         return {}
     ordered_keys = sorted(points_map.keys())
-    vals = [float(points_map[k]["mg_dl"]) for k in ordered_keys if points_map[k].get("mg_dl") is not None]
-    if not vals:
+    valid_keys = [k for k in ordered_keys if points_map[k].get("mg_dl") is not None]
+    if not valid_keys:
         return {}
+    vals = [float(points_map[k]["mg_dl"]) for k in valid_keys]
     n = len(vals)
     mean_mg = sum(vals) / n
     var_mg = sum((v - mean_mg) ** 2 for v in vals) / n
@@ -2575,19 +2662,26 @@ def _compute_glucose_day_stats(points_map: dict[str, dict[str, Any]]) -> dict[st
     cv_pct = round((sd_mg / mean_mg) * 100.0, 1) if mean_mg > 0 else 0.0
     tir_opt = round(sum(1 for v in vals if 70.0 <= v <= 140.0) / n * 100.0, 1)
     tir_clin = round(sum(1 for v in vals if 70.0 <= v <= 180.0) / n * 100.0, 1)
+    tbr_70 = round(sum(1 for v in vals if v < 70.0) / n * 100.0, 1)
+    tbr_54 = round(sum(1 for v in vals if v < 54.0) / n * 100.0, 1)
+    tar_140 = round(sum(1 for v in vals if v > 140.0) / n * 100.0, 1)
+    tar_180 = round(sum(1 for v in vals if v > 180.0) / n * 100.0, 1)
 
-    # Fasting / overnight (00:00..06:59 local time)
+    # Fasting / pre-dawn window (04:00..06:59 local time)
     fasting_vals: list[float] = []
-    for k in ordered_keys:
+    for k in valid_keys:
         try:
-            dt_local = datetime.fromisoformat(k.replace("Z", "+00:00")).astimezone(USER_TZ)
-            if 0 <= dt_local.hour < 7:
+            dt_obj = datetime.fromisoformat(k.replace("Z", "+00:00"))
+            if dt_obj.tzinfo is None:
+                dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+            dt_local = dt_obj.astimezone(USER_TZ)
+            if 4 <= dt_local.hour < 7:
                 fasting_vals.append(float(points_map[k]["mg_dl"]))
         except Exception:
             continue
     fasting_mg = round(sum(fasting_vals) / len(fasting_vals), 1) if fasting_vals else None
 
-    last_k = ordered_keys[-1]
+    last_k = valid_keys[-1]
     last_pt = points_map[last_k]
     return {
         "sample_count": n,
@@ -2599,6 +2693,10 @@ def _compute_glucose_day_stats(points_map: dict[str, dict[str, Any]]) -> dict[st
         "cv_pct": cv_pct,
         "tir_70_140_pct": tir_opt,
         "tir_70_180_pct": tir_clin,
+        "tbr_below_70_pct": tbr_70,
+        "tbr_below_54_pct": tbr_54,
+        "tar_above_140_pct": tar_140,
+        "tar_above_180_pct": tar_180,
         "fasting_mg_dl": fasting_mg,
         "fasting_mmol_l": _mg_to_mmol(fasting_mg) if fasting_mg is not None else None,
         "latest_mg_dl": float(last_pt["mg_dl"]),
@@ -2621,6 +2719,7 @@ async def _llu_login(client: httpx.AsyncClient, email: str, password: str) -> di
     )
     resp.raise_for_status()
     payload = resp.json()
+    _check_llu_status(payload, "auth/login")
     data = payload.get("data") or {}
     if data.get("redirect") and data.get("region"):
         region = str(data["region"]).strip().lower()
@@ -2630,6 +2729,7 @@ async def _llu_login(client: httpx.AsyncClient, email: str, password: str) -> di
         )
         resp.raise_for_status()
         payload = resp.json()
+        _check_llu_status(payload, "auth/login(redirect)")
         data = payload.get("data") or {}
 
     ticket = data.get("authTicket") or {}
@@ -2662,12 +2762,22 @@ async def _llu_sync_latest(force_login: bool = False) -> dict[str, Any]:
         snap = await sess_ref.get()
         if snap.exists:
             session = snap.to_dict() or {}
+            if session.get("token"):
+                session["token"] = _decrypt_llu_token(
+                    str(session["token"]), session.get("token_encrypted")
+                )
 
     now_ts = time.time()
     async with httpx.AsyncClient(timeout=15.0) as client:
         if not session.get("token") or int(session.get("expires_at") or 0) < (now_ts + 86400):
             session = await _llu_login(client, email, password)
-            await sess_ref.set(session, merge=True)
+            stored_token, is_enc = _encrypt_llu_token(str(session["token"]))
+            session_to_store = {
+                **session,
+                "token": stored_token,
+                "token_encrypted": is_enc,
+            }
+            await sess_ref.set(session_to_store, merge=True)
 
         auth_headers = {
             "Authorization": f"Bearer {session['token']}",
@@ -2682,7 +2792,9 @@ async def _llu_sync_latest(force_login: bool = False) -> dict[str, Any]:
         if conn_resp.status_code == 401 and not force_login:
             return await _llu_sync_latest(force_login=True)
         conn_resp.raise_for_status()
-        conns = (conn_resp.json().get("data") or [])
+        conn_payload = conn_resp.json()
+        _check_llu_status(conn_payload, "connections")
+        conns = (conn_payload.get("data") or [])
         if not conns:
             return {
                 "ok": True,
@@ -2699,7 +2811,9 @@ async def _llu_sync_latest(force_login: bool = False) -> dict[str, Any]:
             f"{base}/llu/connections/{patient_id}/graph", headers=auth_headers
         )
         graph_resp.raise_for_status()
-        gdata = graph_resp.json().get("data") or {}
+        graph_payload = graph_resp.json()
+        _check_llu_status(graph_payload, "connections/graph")
+        gdata = graph_payload.get("data") or {}
         conn_obj = gdata.get("connection") or c0
         sensor = conn_obj.get("sensor") or {}
         sensor_start_epoch = sensor.get("a")
@@ -2722,7 +2836,10 @@ async def _llu_sync_latest(force_login: bool = False) -> dict[str, Any]:
             mg = pt.get("ValueInMgPerDl")
             if mg is None:
                 continue
-            dt_utc = _parse_llu_timestamp(pt.get("FactoryTimestamp") or pt.get("Timestamp"))
+            if pt.get("FactoryTimestamp"):
+                dt_utc = _parse_llu_timestamp(pt.get("FactoryTimestamp"), default_tz=timezone.utc)
+            else:
+                dt_utc = _parse_llu_timestamp(pt.get("Timestamp"), default_tz=USER_TZ)
             if not dt_utc:
                 continue
             ts_key = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2764,7 +2881,7 @@ async def _llu_sync_latest(force_login: bool = False) -> dict[str, Any]:
         }
 
 
-@mcp.custom_route("/cron/sync-glucose", methods=["POST", "GET"])
+@mcp.custom_route("/cron/sync-glucose", methods=["POST"])
 async def cron_sync_glucose(request: Request) -> JSONResponse:
     expected = os.environ.get("CRON_SECRET", "").strip()
     if not expected:
@@ -2774,10 +2891,16 @@ async def cron_sync_glucose(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
     try:
         result = await _llu_sync_latest()
-        return JSONResponse(result, status_code=200)
-    except Exception as exc:
+        streaks_synced = False
+        try:
+            await _evaluate_and_sync_streaks(include_google_health=False)
+            streaks_synced = True
+        except Exception as streak_exc:
+            logger.warning("Cron post-sync streak evaluation failed: %s", streak_exc)
+        return JSONResponse({**result, "streaks_synced": streaks_synced}, status_code=200)
+    except Exception:
         logger.exception("Cron glucose sync failed")
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        return JSONResponse({"ok": False, "error": "Internal glucose sync error"}, status_code=500)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -2837,6 +2960,10 @@ async def get_glucose(
                     "cv_pct",
                     "tir_70_140_pct",
                     "tir_70_180_pct",
+                    "tbr_below_70_pct",
+                    "tbr_below_54_pct",
+                    "tar_above_140_pct",
+                    "tar_above_180_pct",
                     "fasting_mg_dl",
                     "fasting_mmol_l",
                 )
@@ -2848,6 +2975,10 @@ async def get_glucose(
                 continue
             try:
                 dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
                 all_points.append((dt, float(mg), pt.get("trend")))
             except Exception:
                 continue
@@ -2872,9 +3003,14 @@ async def get_glucose(
     mean_mg = sum(vals) / n
     sd_mg = math.sqrt(sum((v - mean_mg) ** 2 for v in vals) / n)
     cv_pct = round((sd_mg / mean_mg) * 100.0, 1) if mean_mg > 0 else 0.0
-    gmi_pct = round(3.31 + 0.02392 * mean_mg, 2)
+    gmi_requires_14d = len(daily_stats) < 14
+    gmi_pct = None if gmi_requires_14d else round(3.31 + 0.02392 * mean_mg, 2)
     tir_opt = round(sum(1 for v in vals if 70.0 <= v <= 140.0) / n * 100.0, 1)
     tir_clin = round(sum(1 for v in vals if 70.0 <= v <= 180.0) / n * 100.0, 1)
+    tbr_70 = round(sum(1 for v in vals if v < 70.0) / n * 100.0, 1)
+    tbr_54 = round(sum(1 for v in vals if v < 54.0) / n * 100.0, 1)
+    tar_140 = round(sum(1 for v in vals if v > 140.0) / n * 100.0, 1)
+    tar_180 = round(sum(1 for v in vals if v > 180.0) / n * 100.0, 1)
     fasting_days = [float(d["fasting_mg_dl"]) for d in daily_stats if d.get("fasting_mg_dl") is not None]
     fasting_avg = round(sum(fasting_days) / len(fasting_days), 1) if fasting_days else None
 
@@ -2885,6 +3021,8 @@ async def get_glucose(
     if sensor_expires_at:
         try:
             exp_dt = datetime.fromisoformat(sensor_expires_at.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
             sensor_days_left = round(max(0.0, (exp_dt - datetime.now(timezone.utc)).total_seconds() / 86400.0), 1)
         except Exception:
             pass
@@ -2895,36 +3033,57 @@ async def get_glucose(
         try:
             meals_fn = getattr(get_meals, "fn", get_meals)
             meals_res = await meals_fn(start_date=start, end_date=end)
+            seen_spike_meals: set[tuple[str, str, int, str]] = set()
             for mp in meals_res.get("meals", []):
-                nl = mp.get("nutritionLog", {})
-                start_ts = nl.get("interval", {}).get("startTime")
-                if not start_ts:
+                try:
+                    nl = mp.get("nutritionLog", {})
+                    interval = nl.get("interval", {})
+                    start_ts = interval.get("startTime")
+                    if not start_ts:
+                        continue
+                    m_dt = datetime.fromisoformat(str(start_ts).replace("Z", "+00:00"))
+                    if m_dt.tzinfo is None:
+                        m_dt = m_dt.replace(tzinfo=timezone.utc)
+                    else:
+                        m_dt = m_dt.astimezone(timezone.utc)
+
+                    food_name = str(nl.get("foodDisplayName") or nl.get("food") or "Meal")
+                    food_key = food_name.strip().lower()
+                    kcal_val = float(nl.get("energy", {}).get("kcal") or 0)
+                    m_day = m_dt.astimezone(USER_TZ).date().isoformat()
+                    start_min = m_dt.strftime("%Y-%m-%dT%H:%M")
+                    sig = (m_day, food_key, round(kcal_val), start_min)
+                    if food_key and sig in seen_spike_meals:
+                        continue
+                    seen_spike_meals.add(sig)
+
+                    pre_pts = [v for dt, v, _ in all_points if -20 * 60 <= (dt - m_dt).total_seconds() <= 0]
+                    post_pts = [(dt, v) for dt, v, _ in all_points if 10 * 60 < (dt - m_dt).total_seconds() <= 120 * 60]
+                    if not pre_pts or not post_pts:
+                        continue
+                    pre_mg = sum(pre_pts) / len(pre_pts)
+                    peak_dt, peak_mg = max(post_pts, key=lambda x: x[1])
+                    delta_mg = round(peak_mg - pre_mg, 1)
+                    meal_spikes.append(
+                        {
+                            "meal_time": m_dt.astimezone(USER_TZ).strftime("%Y-%m-%d %H:%M"),
+                            "food": food_name,
+                            "kcal": round(kcal_val, 1),
+                            "carbs_g": round(float(nl.get("totalCarbohydrate", {}).get("grams") or 0), 1),
+                            "pre_meal_mmol_l": _mg_to_mmol(pre_mg),
+                            "peak_mmol_l": _mg_to_mmol(peak_mg),
+                            "delta_mmol_l": round(_mg_to_mmol(peak_mg) - _mg_to_mmol(pre_mg), 2),
+                            "pre_meal_mg_dl": round(pre_mg, 1),
+                            "peak_mg_dl": round(peak_mg, 1),
+                            "delta_mg_dl": delta_mg,
+                            "time_to_peak_min": round((peak_dt - m_dt).total_seconds() / 60.0),
+                        }
+                    )
+                except Exception as meal_exc:
+                    logger.warning("Skipping malformed meal in get_glucose meal_spikes: %s", meal_exc)
                     continue
-                m_dt = datetime.fromisoformat(str(start_ts).replace("Z", "+00:00"))
-                pre_pts = [v for dt, v, _ in all_points if -20 * 60 <= (dt - m_dt).total_seconds() <= 10 * 60]
-                post_pts = [(dt, v) for dt, v, _ in all_points if 10 * 60 < (dt - m_dt).total_seconds() <= 120 * 60]
-                if not pre_pts or not post_pts:
-                    continue
-                pre_mg = sum(pre_pts) / len(pre_pts)
-                peak_dt, peak_mg = max(post_pts, key=lambda x: x[1])
-                delta_mg = round(peak_mg - pre_mg, 1)
-                meal_spikes.append(
-                    {
-                        "meal_time": m_dt.astimezone(USER_TZ).strftime("%Y-%m-%d %H:%M"),
-                        "food": nl.get("foodDisplayName") or nl.get("food") or "Meal",
-                        "kcal": round(float(nl.get("energy", {}).get("kcal") or 0), 1),
-                        "carbs_g": round(float(nl.get("totalCarbohydrate", {}).get("grams") or 0), 1),
-                        "pre_meal_mmol_l": _mg_to_mmol(pre_mg),
-                        "peak_mmol_l": _mg_to_mmol(peak_mg),
-                        "delta_mmol_l": round(_mg_to_mmol(peak_mg) - _mg_to_mmol(pre_mg), 2),
-                        "pre_meal_mg_dl": round(pre_mg, 1),
-                        "peak_mg_dl": round(peak_mg, 1),
-                        "delta_mg_dl": delta_mg,
-                        "time_to_peak_min": round((peak_dt - m_dt).total_seconds() / 60.0),
-                    }
-                )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("get_glucose meal_spikes lookup failed: %s", exc)
 
     return {
         "timezone": USER_TIMEZONE_NAME,
@@ -2945,9 +3104,14 @@ async def get_glucose(
             "mean_mg_dl": round(mean_mg, 1),
             "mean_mmol_l": _mg_to_mmol(mean_mg),
             "gmi_pct": gmi_pct,
+            "gmi_requires_14d": gmi_requires_14d,
             "cv_pct": cv_pct,
             "tir_70_140_pct": tir_opt,
             "tir_70_180_pct": tir_clin,
+            "tbr_below_70_pct": tbr_70,
+            "tbr_below_54_pct": tbr_54,
+            "tar_above_140_pct": tar_140,
+            "tar_above_180_pct": tar_180,
             "fasting_avg_mg_dl": fasting_avg,
             "fasting_avg_mmol_l": _mg_to_mmol(fasting_avg) if fasting_avg is not None else None,
         },
@@ -3232,6 +3396,31 @@ def _cycle_day_for_date(day_iso: str, checkins: list[dict[str, Any]]) -> int | N
         return None
 
 
+def _require_finite(val: float, name: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be a finite number.")
+    return f
+
+
+def _build_backfill_dates(last_ev: str | None, start_floor: str, yesterday_iso: str) -> list[str]:
+    if last_ev and str(last_ev) < yesterday_iso:
+        start_ev = max(start_floor, (_parse_date(str(last_ev)).date() + timedelta(days=1)).isoformat())
+    elif last_ev is None:
+        start_ev = start_floor
+    else:
+        start_ev = yesterday_iso
+    eval_dates: list[str] = []
+    cur = _parse_date(start_ev).date()
+    end_d = _parse_date(yesterday_iso).date()
+    while cur <= end_d:
+        eval_dates.append(cur.isoformat())
+        cur += timedelta(days=1)
+    if yesterday_iso not in eval_dates:
+        eval_dates.append(yesterday_iso)
+    return eval_dates
+
+
 def _is_readiness_paused(
     day_iso: str,
     metric: str,
@@ -3247,12 +3436,14 @@ def _is_readiness_paused(
         return False, None
 
     c_day = _cycle_day_for_date(day_iso, all_checkins)
-    free_days = set(int(x) for x in (cycle_rules.get("menstrual_free_pause_days") or [1, 2]))
+    raw_free = cycle_rules.get("menstrual_free_pause_days")
+    free_days = set(int(x) for x in (raw_free if raw_free is not None else [1, 2]))
     checkin = checkins_by_day.get(day_iso) or {}
     if c_day in free_days:
         return True, f"menstrual_cycle_day_{c_day}"
 
-    pain_thresh = float(cycle_rules.get("joint_pain_pause_threshold") or 5.0)
+    raw_pain = cycle_rules.get("joint_pain_pause_threshold")
+    pain_thresh = float(raw_pain) if raw_pain is not None else 5.0
     pain_types = checkin.get("pain_types") or {}
     muscle_soreness = checkin.get("muscle_soreness") or {}
     for part, ptype in pain_types.items():
@@ -3276,8 +3467,10 @@ def _effective_daily_target(
     base = _resolve_target_for_date(track, day_iso)
     if metric == "steps":
         c_day = _cycle_day_for_date(day_iso, all_checkins)
-        mult_days = set(int(x) for x in (cycle_rules.get("menstrual_step_days") or [1, 2, 3]))
-        mult = float(cycle_rules.get("menstrual_step_multiplier") or 0.75)
+        raw_step_days = cycle_rules.get("menstrual_step_days")
+        mult_days = set(int(x) for x in (raw_step_days if raw_step_days is not None else [1, 2, 3]))
+        raw_mult = cycle_rules.get("menstrual_step_multiplier")
+        mult = float(raw_mult) if raw_mult is not None else 0.75
         if c_day in mult_days and 0.0 < mult < 1.0:
             return round(base * mult)
     return base
@@ -3299,7 +3492,8 @@ def _evaluate_daily_track_pure(
     - Immutable threshold_history (evaluated_days_cache[D].tgt write-once)
     - 24h provisional yesterday reconciliation (refunds auto-spent freeze if reconciled)
     - Automatic Readiness Pause (menstrual free days / joint_tendon pain / RHR)
-    - 12/14 rolling level-up proposal since latest effective_from
+    - Rolling 60-day cache + durable archived_streak_hits for streaks >60d
+    - Rolling level-up proposal since latest effective_from (respects dismissed_level)
     """
     t = {
         **track,
@@ -3308,8 +3502,9 @@ def _evaluate_daily_track_pure(
         "paused_dates": list(track.get("paused_dates") or []),
     }
     cache: dict[str, dict[str, Any]] = t["evaluated_days_cache"]
-    freeze_bank = int(t.get("freeze_bank") or 0)
-    max_freeze = int(t.get("max_freeze_bank") or 2)
+    max_freeze = int(t["max_freeze_bank"]) if t.get("max_freeze_bank") is not None else 2
+    freeze_bank = min(max_freeze, int(t["freeze_bank"]) if t.get("freeze_bank") is not None else 0)
+    archived_hits = int(t.get("archived_streak_hits") or 0)
 
     for day_iso in sorted(eval_dates):
         if day_iso > yesterday_iso:
@@ -3358,15 +3553,21 @@ def _evaluate_daily_track_pure(
             **({"note": note} if note else {}),
         }
 
-    # Trim cache to rolling 21 days for compact Firestore storage
+    # Trim cache to rolling 60 days while preserving archived hits for streaks >60d
     all_cached_days = sorted(cache.keys())
-    if len(all_cached_days) > 21:
-        for old_k in all_cached_days[:-21]:
-            cache.pop(old_k, None)
-        all_cached_days = all_cached_days[-21:]
+    if len(all_cached_days) > 60:
+        for old_k in all_cached_days[:-60]:
+            old_entry = cache.pop(old_k, None) or {}
+            old_st = old_entry.get("status")
+            if old_st == "hit":
+                archived_hits += 1
+            elif old_st not in ("freeze", "paused", "unlogged"):
+                archived_hits = 0
+        all_cached_days = all_cached_days[-60:]
 
     # Recompute current_streak & best_streak from contiguous non-miss tail
     cur_streak = 0
+    saw_miss = False
     for d in reversed(all_cached_days):
         st = cache[d].get("status")
         if st == "hit":
@@ -3374,20 +3575,29 @@ def _evaluate_daily_track_pure(
         elif st in ("freeze", "paused", "unlogged"):
             continue
         else:
+            saw_miss = True
             break
+
+    if saw_miss:
+        archived_hits = 0
+    else:
+        cur_streak += archived_hits
 
     # Earn 1 freeze shield per 7-day milestone (capped at max_freeze_bank)
     prev_streak = int(t.get("current_streak") or 0)
-    if cur_streak >= 7 and (cur_streak // 7) > (prev_streak // 7):
+    if max_freeze > 0 and cur_streak >= 7 and (cur_streak // 7) > (prev_streak // 7):
         freeze_bank = min(max_freeze, freeze_bank + 1)
 
+    t["archived_streak_hits"] = archived_hits
     t["current_streak"] = cur_streak
     t["best_streak"] = max(int(t.get("best_streak") or 0), cur_streak)
-    t["freeze_bank"] = freeze_bank
+    t["freeze_bank"] = min(max_freeze, freeze_bank)
     if eval_dates:
-        t["last_evaluated_date"] = max(d for d in eval_dates if d <= yesterday_iso) if any(d <= yesterday_iso for d in eval_dates) else t.get("last_evaluated_date")
+        evaluated_le_yest = [d for d in eval_dates if d <= yesterday_iso]
+        if evaluated_le_yest:
+            t["last_evaluated_date"] = max(evaluated_le_yest)
 
-    # Check 12/14 rolling level-up ONLY for days >= latest effective_from
+    # Check rolling level-up ONLY for days >= latest effective_from
     cur_tgt = float(t.get("current_target") or 0)
     max_tgt = float(t.get("max_target") or cur_tgt)
     inc = float(t.get("step_increment") or 0)
@@ -3398,15 +3608,148 @@ def _evaluate_daily_track_pure(
     eligible_days = [d for d in all_cached_days if d >= eff_from][-win_days:]
     hits_in_window = sum(1 for d in eligible_days if cache[d].get("status") == "hit")
     t["hits_in_level_window"] = hits_in_window
+    next_level = int(t.get("current_level") or 1) + 1
+    dismissed_level = t.get("dismissed_level")
     if (
         cur_tgt < max_tgt
         and inc > 0
         and hits_in_window >= min_hits
         and t.get("level_up_pending") is None
+        and (dismissed_level is None or int(dismissed_level) != next_level)
     ):
         proposed_tgt = min(max_tgt, cur_tgt + inc)
         t["level_up_pending"] = {
-            "proposed_level": int(t.get("current_level") or 1) + 1,
+            "proposed_level": next_level,
+            "proposed_target": round(proposed_tgt, 1),
+            "unlocked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "hits_in_window": hits_in_window,
+            "window_days": win_days,
+        }
+
+    return t
+
+
+def _evaluate_weekly_strength_track_pure(
+    track: dict[str, Any],
+    strength_days_by_week: dict[str, set[str]],
+    completed_weeks: list[tuple[str, str, str]],
+    cycle_rules: dict[str, Any],
+    checkins_by_day: dict[str, dict[str, Any]],
+    all_checkins: list[dict[str, Any]],
+    rhr_elevated_flag: bool = False,
+) -> dict[str, Any]:
+    """
+    Pure, deterministic weekly strength streak evaluator.
+    `completed_weeks` is a sorted list of (week_key, monday_iso, sunday_iso) for finalized ISO weeks.
+    """
+    t = {
+        **track,
+        "evaluated_days_cache": dict(track.get("evaluated_days_cache") or {}),
+        "threshold_history": list(track.get("threshold_history") or []),
+        "paused_dates": list(track.get("paused_dates") or []),
+    }
+    cache: dict[str, dict[str, Any]] = t["evaluated_days_cache"]
+    max_freeze = int(t["max_freeze_bank"]) if t.get("max_freeze_bank") is not None else 2
+    freeze_bank = min(max_freeze, int(t["freeze_bank"]) if t.get("freeze_bank") is not None else 0)
+
+    for wk_key, mon_iso, sun_iso in completed_weeks:
+        existing = cache.get(wk_key)
+        if existing is not None:
+            continue
+        tgt = _resolve_target_for_date(t, sun_iso)
+        val = float(len(strength_days_by_week.get(wk_key, set())))
+
+        # Check if any day in this week had a manual/readiness pause
+        paused = False
+        pause_reason: str | None = None
+        cur_d = _parse_date(mon_iso).date()
+        end_d = _parse_date(sun_iso).date()
+        while cur_d <= end_d:
+            d_iso = cur_d.isoformat()
+            p_flag, p_rsn = _is_readiness_paused(
+                d_iso, "strength", t, cycle_rules, checkins_by_day, all_checkins, rhr_elevated_flag
+            )
+            if p_flag:
+                paused = True
+                pause_reason = p_rsn
+                break
+            cur_d += timedelta(days=1)
+
+        if val >= tgt:
+            status = "hit"
+            note = None
+        elif paused:
+            status = "paused"
+            note = pause_reason
+        elif freeze_bank > 0:
+            freeze_bank -= 1
+            status = "freeze"
+            note = "auto_freeze_shield"
+        else:
+            status = "miss"
+            note = None
+
+        cache[wk_key] = {
+            "val": round(val, 1),
+            "tgt": round(float(tgt), 1),
+            "status": status,
+            **({"note": note} if note else {}),
+        }
+
+    all_cached_weeks = sorted(cache.keys())
+    if len(all_cached_weeks) > 60:
+        for old_k in all_cached_weeks[:-60]:
+            cache.pop(old_k, None)
+        all_cached_weeks = all_cached_weeks[-60:]
+
+    cur_streak = 0
+    for wk in reversed(all_cached_weeks):
+        st = cache[wk].get("status")
+        if st == "hit":
+            cur_streak += 1
+        elif st in ("freeze", "paused", "unlogged"):
+            continue
+        else:
+            break
+
+    prev_streak = int(t.get("current_streak") or 0)
+    if max_freeze > 0 and cur_streak >= 4 and (cur_streak // 4) > (prev_streak // 4):
+        freeze_bank = min(max_freeze, freeze_bank + 1)
+
+    t["current_streak"] = cur_streak
+    t["best_streak"] = max(int(t.get("best_streak") or 0), cur_streak)
+    t["freeze_bank"] = min(max_freeze, freeze_bank)
+    if completed_weeks:
+        t["last_evaluated_date"] = completed_weeks[-1][2]
+
+    cur_tgt = float(t.get("current_target") or 0)
+    max_tgt = float(t.get("max_target") or cur_tgt)
+    inc = float(t.get("step_increment") or 0)
+    win_days = int(t.get("days_to_level_up") or 21)
+    win_weeks = max(1, win_days // 7)
+    min_hits = int(t.get("min_hits_to_level_up") or 3)
+    eff_from = _latest_effective_from(t)
+    try:
+        eff_dt = _parse_date(eff_from).date()
+        eff_wk_key = f"{eff_dt.isocalendar()[0]:04d}-W{eff_dt.isocalendar()[1]:02d}"
+    except Exception:
+        eff_wk_key = "1970-W01"
+
+    eligible_weeks = [wk for wk in all_cached_weeks if wk >= eff_wk_key][-win_weeks:]
+    hits_in_window = sum(1 for wk in eligible_weeks if cache[wk].get("status") == "hit")
+    t["hits_in_level_window"] = hits_in_window
+    next_level = int(t.get("current_level") or 1) + 1
+    dismissed_level = t.get("dismissed_level")
+    if (
+        cur_tgt < max_tgt
+        and inc > 0
+        and hits_in_window >= min_hits
+        and t.get("level_up_pending") is None
+        and (dismissed_level is None or int(dismissed_level) != next_level)
+    ):
+        proposed_tgt = min(max_tgt, cur_tgt + inc)
+        t["level_up_pending"] = {
+            "proposed_level": next_level,
             "proposed_target": round(proposed_tgt, 1),
             "unlocked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "hits_in_window": hits_in_window,
@@ -3426,23 +3769,26 @@ async def _load_streaks_doc(force_refresh: bool = False) -> dict[str, Any]:
     try:
         db = _get_firestore_client()
         snap = await db.collection(PROFILE_COLLECTION).document("streaks").get()
-        if snap.exists:
-            data = snap.to_dict() or {}
-            merged = {
-                **defaults,
-                **{k: v for k, v in data.items() if k not in ("tracks", "cycle_rules")},
-                "cycle_rules": {**defaults["cycle_rules"], **(data.get("cycle_rules") or {})},
-                "tracks": {
-                    m: {**defaults["tracks"][m], **((data.get("tracks") or {}).get(m) or {})}
-                    for m in VALID_STREAK_METRICS
-                },
-            }
-            _streaks_cache = dict(merged)
-            _streaks_cache_ts = now
-            return merged
     except Exception as exc:
-        logger.warning("Failed to load user_profile/streaks: %s", exc)
+        logger.warning("Failed to load user_profile/streaks (not caching defaults): %s", exc)
+        raise RuntimeError("Failed to load user_profile/streaks from Firestore") from exc
 
+    if snap.exists:
+        data = snap.to_dict() or {}
+        merged = {
+            **defaults,
+            **{k: v for k, v in data.items() if k not in ("tracks", "cycle_rules")},
+            "cycle_rules": {**defaults["cycle_rules"], **(data.get("cycle_rules") or {})},
+            "tracks": {
+                m: {**defaults["tracks"][m], **((data.get("tracks") or {}).get(m) or {})}
+                for m in VALID_STREAK_METRICS
+            },
+        }
+        _streaks_cache = dict(merged)
+        _streaks_cache_ts = now
+        return merged
+
+    # Document genuinely does not exist yet -> safe to initialize defaults
     _streaks_cache = dict(defaults)
     _streaks_cache_ts = now
     return defaults
@@ -3464,15 +3810,17 @@ async def _evaluate_and_sync_streaks(
     include_google_health: bool = True,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Run delta catch-up evaluation up to yesterday + compute live today overlay."""
-    doc = await _load_streaks_doc()
+    doc = await _load_streaks_doc(force_refresh=True)
     today_dt = datetime.now(USER_TZ).date()
     today_iso = today_dt.isoformat()
     yesterday_iso = (today_dt - timedelta(days=1)).isoformat()
     start_14d = (today_dt - timedelta(days=14)).isoformat()
+    start_28d = (today_dt - timedelta(days=28)).isoformat()
     start_45d = (today_dt - timedelta(days=45)).isoformat()
+    start_60d = (today_dt - timedelta(days=60)).isoformat()
 
     db = _get_firestore_client()
-    # Load checkins (45d for cycle context + pain_types) and glucose_days (14d) and strength_logs (28d)
+    # Load checkins (45d), glucose_days (14d), and strength_logs (60d)
     checkins: list[dict[str, Any]] = []
     async for snap in db.collection(CHECKIN_COLLECTION).where("date", ">=", start_45d).stream():
         d = snap.to_dict() or {}
@@ -3486,43 +3834,104 @@ async def _evaluate_and_sync_streaks(
         d.setdefault("date", snap.id)
         glucose_by_day[str(d["date"])] = d
 
+    strength_days_by_week: dict[str, set[str]] = defaultdict(set)
+    try:
+        async for snap in db.collection(STRENGTH_COLLECTION).where("date", ">=", start_60d).stream():
+            d = snap.to_dict() or {}
+            s_day = str(d.get("date") or "")
+            if s_day:
+                try:
+                    dt_s = _parse_date(s_day).date()
+                    iso_y, iso_w, _ = dt_s.isocalendar()
+                    strength_days_by_week[f"{iso_y:04d}-W{iso_w:02d}"].add(s_day)
+                except Exception:
+                    continue
+    except Exception as exc:
+        logger.warning("_evaluate_and_sync_streaks strength_logs load failed: %s", exc)
+
     steps_by_day: dict[str, float] = {}
+    rhr_elevated_flag = False
+    protein_by_day: dict[str, float | None] = {}
+    today_protein_g: float | None = None
+
+    cycle_rules = doc.get("cycle_rules") or {}
+    tracks = doc.get("tracks") or {}
+
     if include_google_health:
         try:
             steps_fn = getattr(get_steps, "fn", get_steps)
             st_res = await steps_fn(start_date=start_14d, end_date=today_iso)
             for k, v in (st_res.get("daily_steps") or {}).items():
                 steps_by_day[k] = float(v)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("_evaluate_and_sync_streaks get_steps failed: %s", exc)
 
-    # Build delta date list (yesterday + up to 7 missed days)
-    cycle_rules = doc.get("cycle_rules") or {}
-    tracks = doc.get("tracks") or {}
+        try:
+            rec_fn = getattr(get_recovery_vitals, "fn", get_recovery_vitals)
+            rec_res = await rec_fn(start_date=start_28d, end_date=today_iso)
+            rhr_delta = _compute_rhr_recovery_delta(rec_res.get("daily_vitals") or {})
+            rhr_elevated_flag = bool(rhr_delta.get("rhr_elevated_flag"))
+        except Exception as exc:
+            logger.warning("_evaluate_and_sync_streaks get_recovery_vitals failed: %s", exc)
+
+        if tracks.get("protein", {}).get("enabled"):
+            try:
+                meals_fn = getattr(get_meals, "fn", get_meals)
+                meals_res = await meals_fn(start_date=start_14d, end_date=today_iso)
+                p_agg: dict[str, dict[str, float]] = defaultdict(
+                    lambda: {"kcal": 0.0, "protein_g": 0.0, "count": 0}
+                )
+                seen_p_meals: set[tuple[str, str, int, str]] = set()
+                for pt in meals_res.get("meals", []):
+                    nl = pt.get("nutritionLog", {})
+                    interval = nl.get("interval", {})
+                    day = _format_proto_date(
+                        interval.get("civilStartTime", {}).get("date") or interval.get("startTime")
+                    )
+                    food_key = str(nl.get("foodDisplayName") or nl.get("food") or "").strip().lower()
+                    kcal_val = float(nl.get("energy", {}).get("kcal") or 0)
+                    start_min = str(interval.get("startTime") or "")[:16]
+                    sig = (day, food_key, round(kcal_val), start_min)
+                    if food_key and sig in seen_p_meals:
+                        continue
+                    seen_p_meals.add(sig)
+                    p_agg[day]["kcal"] += kcal_val
+                    for n in nl.get("nutrients", []):
+                        if str(n.get("nutrient", "")).upper() == "PROTEIN":
+                            p_agg[day]["protein_g"] += float(n.get("quantity", {}).get("grams") or 0)
+                    p_agg[day]["count"] += 1
+
+                for day, m_vals in p_agg.items():
+                    if day == today_iso:
+                        today_protein_g = round(m_vals["protein_g"], 1)
+                    elif day < today_iso:
+                        intake = m_vals["kcal"]
+                        mcount = int(m_vals["count"])
+                        is_complete = intake >= 1000.0 or (mcount >= 2 and intake >= 600.0)
+                        protein_by_day[day] = round(m_vals["protein_g"], 1) if is_complete else None
+            except Exception as exc:
+                logger.warning("_evaluate_and_sync_streaks get_meals (protein) failed: %s", exc)
+
     changed = False
 
-    # 1. Steps track
+    # 1. Steps track (multi-day backfill up to 14d)
     st_track = tracks["steps"]
     if st_track.get("enabled") and steps_by_day:
-        last_ev = st_track.get("last_evaluated_date")
-        if last_ev and last_ev < yesterday_iso:
-            start_ev = max(start_14d, (_parse_date(last_ev).date() + timedelta(days=1)).isoformat())
-        else:
-            start_ev = yesterday_iso
-        eval_dates: list[str] = []
-        cur = _parse_date(start_ev).date()
-        end_d = _parse_date(yesterday_iso).date()
-        while cur <= end_d:
-            eval_dates.append(cur.isoformat())
-            cur += timedelta(days=1)
-        if yesterday_iso not in eval_dates:
-            eval_dates.append(yesterday_iso)
+        eval_dates = _build_backfill_dates(st_track.get("last_evaluated_date"), start_14d, yesterday_iso)
         tracks["steps"] = _evaluate_daily_track_pure(
-            st_track, "steps", steps_by_day, eval_dates, yesterday_iso, cycle_rules, checkins_by_day, checkins
+            st_track,
+            "steps",
+            steps_by_day,
+            eval_dates,
+            yesterday_iso,
+            cycle_rules,
+            checkins_by_day,
+            checkins,
+            rhr_elevated_flag=rhr_elevated_flag,
         )
         changed = True
 
-    # 2. CGM TIR track (require >= 180 samples ~65% uptime to count; otherwise unlogged)
+    # 2. CGM TIR track (multi-day backfill up to 14d; require >= 180 samples ~65% uptime)
     cgm_track = tracks["cgm_tir"]
     if cgm_track.get("enabled") and glucose_by_day:
         cgm_vals: dict[str, float | None] = {}
@@ -3531,8 +3940,61 @@ async def _evaluate_and_sync_streaks(
                 cgm_vals[day_k] = float(gdoc["tir_70_140_pct"])
             else:
                 cgm_vals[day_k] = None
+        cgm_eval_dates = _build_backfill_dates(cgm_track.get("last_evaluated_date"), start_14d, yesterday_iso)
         tracks["cgm_tir"] = _evaluate_daily_track_pure(
-            cgm_track, "cgm_tir", cgm_vals, [yesterday_iso], yesterday_iso, cycle_rules, checkins_by_day, checkins
+            cgm_track,
+            "cgm_tir",
+            cgm_vals,
+            cgm_eval_dates,
+            yesterday_iso,
+            cycle_rules,
+            checkins_by_day,
+            checkins,
+        )
+        changed = True
+
+    # 3. Strength track (weekly distinct strength days in completed ISO weeks vs current_target)
+    str_track = tracks["strength"]
+    cur_week_monday = today_dt - timedelta(days=today_dt.weekday())
+    cur_iso_y, cur_iso_w, _ = today_dt.isocalendar()
+    cur_week_key = f"{cur_iso_y:04d}-W{cur_iso_w:02d}"
+    if str_track.get("enabled"):
+        # Build completed ISO weeks in the last 8 weeks (up to last Sunday)
+        completed_weeks: list[tuple[str, str, str]] = []
+        last_ev_str = str_track.get("last_evaluated_date")
+        for w_back in range(8, 0, -1):
+            mon_d = cur_week_monday - timedelta(weeks=w_back)
+            sun_d = mon_d + timedelta(days=6)
+            sun_iso = sun_d.isoformat()
+            if last_ev_str and sun_iso <= str(last_ev_str):
+                continue
+            iy, iw, _ = mon_d.isocalendar()
+            completed_weeks.append((f"{iy:04d}-W{iw:02d}", mon_d.isoformat(), sun_iso))
+        if completed_weeks:
+            tracks["strength"] = _evaluate_weekly_strength_track_pure(
+                str_track,
+                strength_days_by_week,
+                completed_weeks,
+                cycle_rules,
+                checkins_by_day,
+                checkins,
+                rhr_elevated_flag=rhr_elevated_flag,
+            )
+            changed = True
+
+    # 4. Protein track (opt-in, complete-day gated, multi-day backfill up to 14d)
+    prot_track = tracks["protein"]
+    if prot_track.get("enabled") and include_google_health:
+        prot_eval_dates = _build_backfill_dates(prot_track.get("last_evaluated_date"), start_14d, yesterday_iso)
+        tracks["protein"] = _evaluate_daily_track_pure(
+            prot_track,
+            "protein",
+            protein_by_day,
+            prot_eval_dates,
+            yesterday_iso,
+            cycle_rules,
+            checkins_by_day,
+            checkins,
         )
         changed = True
 
@@ -3550,8 +4012,12 @@ async def _evaluate_and_sync_streaks(
             val_today = steps_by_day.get(today_iso)
         elif m == "cgm_tir" and today_iso in glucose_by_day:
             val_today = glucose_by_day[today_iso].get("tir_70_140_pct")
+        elif m == "strength":
+            val_today = float(len(strength_days_by_week.get(cur_week_key, set())))
+        elif m == "protein":
+            val_today = today_protein_g
         paused_t, pause_reason = _is_readiness_paused(
-            today_iso, m, tr, cycle_rules, checkins_by_day, checkins
+            today_iso, m, tr, cycle_rules, checkins_by_day, checkins, rhr_elevated_flag=rhr_elevated_flag
         )
         if paused_t:
             st_today = "paused"
@@ -3657,7 +4123,7 @@ async def update_streak_rules(
     if act == "customize_cycle_rules":
         cr = dict(doc.get("cycle_rules") or {})
         if menstrual_step_multiplier is not None:
-            m_val = float(menstrual_step_multiplier)
+            m_val = _require_finite(menstrual_step_multiplier, "menstrual_step_multiplier")
             if not (0.25 <= m_val <= 1.0):
                 raise ValueError("menstrual_step_multiplier must be between 0.25 and 1.0.")
             cr["menstrual_step_multiplier"] = round(m_val, 2)
@@ -3666,7 +4132,8 @@ async def update_streak_rules(
         if menstrual_free_pause_days is not None:
             cr["menstrual_free_pause_days"] = sorted({int(d) for d in menstrual_free_pause_days if 1 <= int(d) <= 10})
         if joint_pain_pause_threshold is not None:
-            cr["joint_pain_pause_threshold"] = round(max(1.0, min(10.0, float(joint_pain_pause_threshold))), 1)
+            jp_val = _require_finite(joint_pain_pause_threshold, "joint_pain_pause_threshold")
+            cr["joint_pain_pause_threshold"] = round(max(1.0, min(10.0, jp_val)), 1)
         doc["cycle_rules"] = cr
         await _save_streaks_doc(doc, updated_by="gemini_mcp")
         return {"ok": True, "action": act, "cycle_rules": cr}
@@ -3685,39 +4152,85 @@ async def update_streak_rules(
         tr["current_level"] = int(pending["proposed_level"])
         tr["current_target"] = new_tgt
         tr["level_up_pending"] = None
+        tr["dismissed_level"] = None
         history.append({"effective_from": tomorrow_iso, "target": new_tgt})
         tr["threshold_history"] = history
     elif act == "dismiss_level_up":
+        pending = tr.get("level_up_pending")
+        if isinstance(pending, dict) and pending.get("proposed_level") is not None:
+            tr["dismissed_level"] = int(pending["proposed_level"])
+        else:
+            tr["dismissed_level"] = int(tr.get("current_level") or 1) + 1
         tr["level_up_pending"] = None
     elif act == "customize":
+        effective_max = (
+            round(_require_finite(max_target, "max_target"), 1)
+            if max_target is not None
+            else float(tr.get("max_target") or tr.get("current_target") or 0)
+        )
+        if max_target is not None and effective_max <= 0:
+            raise ValueError("max_target must be > 0.")
+
         if custom_target is not None:
-            new_tgt = round(float(custom_target), 1)
+            new_tgt = round(_require_finite(custom_target, "custom_target"), 1)
             if new_tgt <= 0:
                 raise ValueError("custom_target must be > 0.")
+            if new_tgt > effective_max:
+                raise ValueError(f"custom_target ({new_tgt}) cannot exceed max_target ({effective_max}).")
             if new_tgt != float(tr.get("current_target") or 0):
                 tr["current_target"] = new_tgt
                 history.append({"effective_from": tomorrow_iso, "target": new_tgt})
                 tr["threshold_history"] = history
                 tr["level_up_pending"] = None
-        if step_increment is not None:
-            tr["step_increment"] = round(max(0.0, float(step_increment)), 1)
+                tr["dismissed_level"] = None
+
         if max_target is not None:
-            tr["max_target"] = round(max(float(tr["current_target"]), float(max_target)), 1)
+            cur_tgt_now = float(tr.get("current_target") or 0)
+            if effective_max < cur_tgt_now:
+                raise ValueError(f"max_target ({effective_max}) cannot be less than current_target ({cur_tgt_now}).")
+            tr["max_target"] = effective_max
+            tr["dismissed_level"] = None
+
+        if step_increment is not None:
+            inc_val = _require_finite(step_increment, "step_increment")
+            if inc_val < 0:
+                raise ValueError("step_increment must be >= 0.")
+            tr["step_increment"] = round(inc_val, 1)
+            tr["dismissed_level"] = None
+
         if days_to_level_up is not None:
             tr["days_to_level_up"] = max(7, min(60, int(days_to_level_up)))
+            if min_hits_to_level_up is None:
+                tr["min_hits_to_level_up"] = min(
+                    int(tr.get("min_hits_to_level_up") or 1), tr["days_to_level_up"]
+                )
+            tr["dismissed_level"] = None
+
         if min_hits_to_level_up is not None:
-            tr["min_hits_to_level_up"] = max(1, min(int(tr["days_to_level_up"]), int(min_hits_to_level_up)))
+            mh = int(min_hits_to_level_up)
+            dl = int(tr.get("days_to_level_up") or 14)
+            if mh < 1 or mh > dl:
+                raise ValueError(f"min_hits_to_level_up ({mh}) must be between 1 and days_to_level_up ({dl}).")
+            tr["min_hits_to_level_up"] = mh
+            tr["dismissed_level"] = None
+
         if max_freeze_bank is not None:
-            tr["max_freeze_bank"] = max(0, min(5, int(max_freeze_bank)))
+            mfb = max(0, min(5, int(max_freeze_bank)))
+            tr["max_freeze_bank"] = mfb
+            cur_frz = int(tr["freeze_bank"]) if tr.get("freeze_bank") is not None else 0
+            tr["freeze_bank"] = min(mfb, cur_frz)
     elif act == "pause_today":
         paused = list(tr.get("paused_dates") or [])
         if today_iso not in paused:
             paused.append(today_iso)
         tr["paused_dates"] = paused[-30:]
     elif act == "grant_freeze":
-        tr["freeze_bank"] = min(int(tr.get("max_freeze_bank") or 2), int(tr.get("freeze_bank") or 0) + 1)
+        max_frz = int(tr["max_freeze_bank"]) if tr.get("max_freeze_bank") is not None else 2
+        cur_frz = int(tr["freeze_bank"]) if tr.get("freeze_bank") is not None else 0
+        tr["freeze_bank"] = min(max_frz, cur_frz + 1)
     elif act == "spend_freeze":
-        tr["freeze_bank"] = max(0, int(tr.get("freeze_bank") or 0) - 1)
+        cur_frz = int(tr["freeze_bank"]) if tr.get("freeze_bank") is not None else 0
+        tr["freeze_bank"] = max(0, cur_frz - 1)
     elif act == "toggle_enabled":
         tr["enabled"] = bool(enabled) if enabled is not None else not bool(tr.get("enabled"))
 
