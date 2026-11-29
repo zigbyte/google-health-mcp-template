@@ -37,6 +37,8 @@ Google Cloud Run (your-service.run.app)
 | `get_body_composition` | `weight`, `body-fat` | Read · Last 30 days (lbs/kg, EWMA trend, body fat %, auto-attached profile & goals) |
 | `get_user_profile` | Env physiology + Firestore `user_profile/goals` | Read · Base profile, North Star + Phase Milestones, computed athletic bands & pace |
 | `update_user_goals` | Firestore `user_profile/goals` (+ `history/`) | Write · Update North Star, `optimal` vs `custom` weight, pace, nutrition phase, Phase milestones |
+| `get_streaks` | Firestore `user_profile/streaks` + Google Health/CGM | Read · Progressive streaks (Steps 6k→10k, CGM TIR, Strength, opt-in Protein), Freeze Shields, cycle rules & level-up proposals |
+| `update_streak_rules` | Firestore `user_profile/streaks` | Write · Approve/dismiss level-ups, customize targets/increments, pause today, manage Freeze Shields & menstrual cycle multipliers |
 | `get_daily_cut_summary` | Combined TDEE + meals + hydration + weight + recovery + glucose + supplements | Read · Last 7 days (1-call net deficit with completeness gate, EWMA weight, RHR delta, sleep debt, cycle context & CGM summary) |
 | `get_glucose` | LibreLinkUp → Firestore `glucose_days` | Read · Last 7 days (live reading + trend, TIR 70–140 & 70–180, Mean, %CV, GMI, fasting, 2h post-meal spikes) |
 | `log_meal` | `nutrition-log` | Write · Log food, calories, macros, meal type |

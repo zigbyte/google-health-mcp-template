@@ -336,6 +336,21 @@ _firestore_client: Any = None
 _goals_cache: dict[str, Any] | None = None
 _goals_cache_ts: float = 0.0
 _GOALS_CACHE_TTL_SEC = 60.0
+_streaks_cache: dict[str, Any] | None = None
+_streaks_cache_ts: float = 0.0
+_STREAKS_CACHE_TTL_SEC = 60.0
+
+VALID_STREAK_METRICS = ("steps", "cgm_tir", "strength", "protein")
+VALID_STREAK_ACTIONS = (
+    "approve_level_up",
+    "dismiss_level_up",
+    "customize",
+    "customize_cycle_rules",
+    "pause_today",
+    "spend_freeze",
+    "grant_freeze",
+    "toggle_enabled",
+)
 
 VALID_WEIGHT_MODES = ("optimal", "custom")
 VALID_PACE_MODES = ("optimal", "slow", "normal", "medium_fast", "fast", "by_date")
@@ -1775,7 +1790,14 @@ async def get_daily_cut_summary(
         except Exception:
             return {"logs": []}
 
-    energy_res, meals_res, hydration_res, body_res, recovery_res, checkins_res, sleep_res, glucose_res, supp_res = (
+    async def _safe_streaks() -> dict[str, Any]:
+        try:
+            s_doc, s_ov = await _evaluate_and_sync_streaks(include_google_health=True)
+            return _compact_streaks_summary(s_doc, s_ov)
+        except Exception:
+            return {}
+
+    energy_res, meals_res, hydration_res, body_res, recovery_res, checkins_res, sleep_res, glucose_res, supp_res, streaks_compact = (
         await asyncio.gather(
             energy_fn(start_date=start, end_date=end),
             meals_fn(start_date=start, end_date=end),
@@ -1786,6 +1808,7 @@ async def get_daily_cut_summary(
             _safe_sleep(),
             _safe_glucose(),
             _safe_supplements(),
+            _safe_streaks(),
         )
     )
 
@@ -1987,6 +2010,7 @@ async def get_daily_cut_summary(
             latest_waist_in=latest_waist_in,
         ),
         "goals": _compact_goals_summary(goals, computed_targets),
+        "streaks": streaks_compact,
         "derived_signals": derived_signals,
         "start_date": start,
         "end_date": end,
@@ -3068,6 +3092,638 @@ async def delete_supplement_med_log(log_id: str) -> dict[str, Any]:
         return {"status": "not_found", "log_id": cleaned}
     await doc_ref.delete()
     return {"status": "deleted", "log_id": cleaned}
+
+
+# ============================================================================
+# PROGRESSIVE STREAKS (FIRESTORE: user_profile/streaks)
+# ============================================================================
+
+
+def _default_streaks_doc() -> dict[str, Any]:
+    today_iso = datetime.now(USER_TZ).date().isoformat()
+    return {
+        "timezone": USER_TIMEZONE_NAME,
+        "updated_at": None,
+        "updated_by": "default",
+        "cycle_rules": {
+            "menstrual_step_multiplier": 0.75,
+            "menstrual_step_days": [1, 2, 3],
+            "menstrual_free_pause_days": [1, 2],
+            "joint_pain_pause_threshold": 5.0,
+            "rhr_sigma_pause_threshold": 2.0,
+        },
+        "tracks": {
+            "steps": {
+                "enabled": True,
+                "unit": "steps",
+                "cadence": "daily",
+                "current_level": 1,
+                "current_target": 6000,
+                "step_increment": 1000,
+                "max_target": 10000,
+                "days_to_level_up": 14,
+                "min_hits_to_level_up": 12,
+                "level_up_pending": None,
+                "freeze_bank": 1,
+                "max_freeze_bank": 2,
+                "current_streak": 0,
+                "best_streak": 0,
+                "last_evaluated_date": None,
+                "paused_dates": [],
+                "threshold_history": [{"effective_from": today_iso, "target": 6000}],
+                "evaluated_days_cache": {},
+            },
+            "cgm_tir": {
+                "enabled": True,
+                "unit": "%",
+                "cadence": "daily",
+                "current_level": 1,
+                "current_target": 80,
+                "step_increment": 5,
+                "max_target": 95,
+                "days_to_level_up": 14,
+                "min_hits_to_level_up": 12,
+                "level_up_pending": None,
+                "freeze_bank": 1,
+                "max_freeze_bank": 2,
+                "current_streak": 0,
+                "best_streak": 0,
+                "last_evaluated_date": None,
+                "paused_dates": [],
+                "threshold_history": [{"effective_from": today_iso, "target": 80}],
+                "evaluated_days_cache": {},
+            },
+            "strength": {
+                "enabled": True,
+                "unit": "sessions/wk",
+                "cadence": "weekly",
+                "current_level": 1,
+                "current_target": 2,
+                "step_increment": 1,
+                "max_target": 4,
+                "days_to_level_up": 21,
+                "min_hits_to_level_up": 3,
+                "level_up_pending": None,
+                "freeze_bank": 1,
+                "max_freeze_bank": 2,
+                "current_streak": 0,
+                "best_streak": 0,
+                "last_evaluated_date": None,
+                "paused_dates": [],
+                "threshold_history": [{"effective_from": today_iso, "target": 2}],
+                "evaluated_days_cache": {},
+            },
+            "protein": {
+                "enabled": False,
+                "unit": "g",
+                "cadence": "daily",
+                "current_level": 1,
+                "current_target": 120,
+                "step_increment": 10,
+                "max_target": 140,
+                "days_to_level_up": 14,
+                "min_hits_to_level_up": 12,
+                "level_up_pending": None,
+                "freeze_bank": 1,
+                "max_freeze_bank": 2,
+                "current_streak": 0,
+                "best_streak": 0,
+                "last_evaluated_date": None,
+                "paused_dates": [],
+                "threshold_history": [{"effective_from": today_iso, "target": 120}],
+                "evaluated_days_cache": {},
+            },
+        },
+    }
+
+
+def _resolve_target_for_date(track: dict[str, Any], day_iso: str) -> float:
+    history = track.get("threshold_history") or []
+    applicable = [h for h in history if str(h.get("effective_from") or "") <= day_iso]
+    if applicable:
+        applicable.sort(key=lambda h: str(h.get("effective_from") or ""))
+        return float(applicable[-1]["target"])
+    if history:
+        ordered = sorted(history, key=lambda h: str(h.get("effective_from") or ""))
+        return float(ordered[0]["target"])
+    return float(track.get("current_target") or 0)
+
+
+def _latest_effective_from(track: dict[str, Any]) -> str:
+    history = track.get("threshold_history") or []
+    if not history:
+        return "1970-01-01"
+    return max(str(h.get("effective_from") or "1970-01-01") for h in history)
+
+
+def _cycle_day_for_date(day_iso: str, checkins: list[dict[str, Any]]) -> int | None:
+    d1s = [
+        str(c.get("date"))
+        for c in checkins
+        if c.get("cycle_day_1") is True and str(c.get("date") or "") <= day_iso
+    ]
+    if not d1s:
+        return None
+    latest_d1 = max(d1s)
+    try:
+        diff = (_parse_date(day_iso).date() - _parse_date(latest_d1).date()).days + 1
+        return diff if 1 <= diff <= 45 else None
+    except Exception:
+        return None
+
+
+def _is_readiness_paused(
+    day_iso: str,
+    metric: str,
+    track: dict[str, Any],
+    cycle_rules: dict[str, Any],
+    checkins_by_day: dict[str, dict[str, Any]],
+    all_checkins: list[dict[str, Any]],
+    rhr_elevated_flag: bool = False,
+) -> tuple[bool, str | None]:
+    if day_iso in (track.get("paused_dates") or []):
+        return True, "manual_pause"
+    if metric not in ("steps", "strength"):
+        return False, None
+
+    c_day = _cycle_day_for_date(day_iso, all_checkins)
+    free_days = set(int(x) for x in (cycle_rules.get("menstrual_free_pause_days") or [1, 2]))
+    checkin = checkins_by_day.get(day_iso) or {}
+    if c_day in free_days:
+        return True, f"menstrual_cycle_day_{c_day}"
+
+    pain_thresh = float(cycle_rules.get("joint_pain_pause_threshold") or 5.0)
+    pain_types = checkin.get("pain_types") or {}
+    muscle_soreness = checkin.get("muscle_soreness") or {}
+    for part, ptype in pain_types.items():
+        if str(ptype).lower() == "joint_tendon":
+            score = float(muscle_soreness.get(part) or checkin.get("soreness") or 0)
+            if score >= pain_thresh:
+                return True, f"joint_tendon_pain_{part}"
+
+    if rhr_elevated_flag:
+        return True, "rhr_elevated_recovery"
+    return False, None
+
+
+def _effective_daily_target(
+    day_iso: str,
+    metric: str,
+    track: dict[str, Any],
+    cycle_rules: dict[str, Any],
+    all_checkins: list[dict[str, Any]],
+) -> float:
+    base = _resolve_target_for_date(track, day_iso)
+    if metric == "steps":
+        c_day = _cycle_day_for_date(day_iso, all_checkins)
+        mult_days = set(int(x) for x in (cycle_rules.get("menstrual_step_days") or [1, 2, 3]))
+        mult = float(cycle_rules.get("menstrual_step_multiplier") or 0.75)
+        if c_day in mult_days and 0.0 < mult < 1.0:
+            return round(base * mult)
+    return base
+
+
+def _evaluate_daily_track_pure(
+    track: dict[str, Any],
+    metric: str,
+    day_values: dict[str, float | None],
+    eval_dates: list[str],
+    yesterday_iso: str,
+    cycle_rules: dict[str, Any],
+    checkins_by_day: dict[str, dict[str, Any]],
+    all_checkins: list[dict[str, Any]],
+    rhr_elevated_flag: bool = False,
+) -> dict[str, Any]:
+    """
+    Pure, deterministic daily streak evaluator with:
+    - Immutable threshold_history (evaluated_days_cache[D].tgt write-once)
+    - 24h provisional yesterday reconciliation (refunds auto-spent freeze if reconciled)
+    - Automatic Readiness Pause (menstrual free days / joint_tendon pain / RHR)
+    - 12/14 rolling level-up proposal since latest effective_from
+    """
+    t = {
+        **track,
+        "evaluated_days_cache": dict(track.get("evaluated_days_cache") or {}),
+        "threshold_history": list(track.get("threshold_history") or []),
+        "paused_dates": list(track.get("paused_dates") or []),
+    }
+    cache: dict[str, dict[str, Any]] = t["evaluated_days_cache"]
+    freeze_bank = int(t.get("freeze_bank") or 0)
+    max_freeze = int(t.get("max_freeze_bank") or 2)
+
+    for day_iso in sorted(eval_dates):
+        if day_iso > yesterday_iso:
+            continue
+        existing = cache.get(day_iso)
+        # Only re-evaluate yesterday (provisional 24h window) or never-evaluated days
+        if existing is not None and day_iso < yesterday_iso:
+            continue
+
+        # If yesterday previously auto-spent a freeze, refund before re-evaluating
+        if existing is not None and day_iso == yesterday_iso and existing.get("status") == "freeze":
+            freeze_bank = min(max_freeze, freeze_bank + 1)
+
+        # Write-once target for date D
+        tgt = (
+            float(existing["tgt"])
+            if existing is not None and existing.get("tgt") is not None
+            else _effective_daily_target(day_iso, metric, t, cycle_rules, all_checkins)
+        )
+        val = day_values.get(day_iso)
+        paused, pause_reason = _is_readiness_paused(
+            day_iso, metric, t, cycle_rules, checkins_by_day, all_checkins, rhr_elevated_flag
+        )
+
+        if val is not None and val >= tgt:
+            status = "hit"
+            note = None
+        elif paused:
+            status = "paused"
+            note = pause_reason
+        elif val is None and metric in ("cgm_tir", "protein"):
+            status = "unlogged"
+            note = "sensor_uptime_or_unlogged"
+        elif freeze_bank > 0:
+            freeze_bank -= 1
+            status = "freeze"
+            note = "auto_freeze_shield"
+        else:
+            status = "miss"
+            note = None
+
+        cache[day_iso] = {
+            "val": round(float(val), 1) if val is not None else None,
+            "tgt": round(float(tgt), 1),
+            "status": status,
+            **({"note": note} if note else {}),
+        }
+
+    # Trim cache to rolling 21 days for compact Firestore storage
+    all_cached_days = sorted(cache.keys())
+    if len(all_cached_days) > 21:
+        for old_k in all_cached_days[:-21]:
+            cache.pop(old_k, None)
+        all_cached_days = all_cached_days[-21:]
+
+    # Recompute current_streak & best_streak from contiguous non-miss tail
+    cur_streak = 0
+    for d in reversed(all_cached_days):
+        st = cache[d].get("status")
+        if st == "hit":
+            cur_streak += 1
+        elif st in ("freeze", "paused", "unlogged"):
+            continue
+        else:
+            break
+
+    # Earn 1 freeze shield per 7-day milestone (capped at max_freeze_bank)
+    prev_streak = int(t.get("current_streak") or 0)
+    if cur_streak >= 7 and (cur_streak // 7) > (prev_streak // 7):
+        freeze_bank = min(max_freeze, freeze_bank + 1)
+
+    t["current_streak"] = cur_streak
+    t["best_streak"] = max(int(t.get("best_streak") or 0), cur_streak)
+    t["freeze_bank"] = freeze_bank
+    if eval_dates:
+        t["last_evaluated_date"] = max(d for d in eval_dates if d <= yesterday_iso) if any(d <= yesterday_iso for d in eval_dates) else t.get("last_evaluated_date")
+
+    # Check 12/14 rolling level-up ONLY for days >= latest effective_from
+    cur_tgt = float(t.get("current_target") or 0)
+    max_tgt = float(t.get("max_target") or cur_tgt)
+    inc = float(t.get("step_increment") or 0)
+    win_days = int(t.get("days_to_level_up") or 14)
+    min_hits = int(t.get("min_hits_to_level_up") or 12)
+    eff_from = _latest_effective_from(t)
+
+    eligible_days = [d for d in all_cached_days if d >= eff_from][-win_days:]
+    hits_in_window = sum(1 for d in eligible_days if cache[d].get("status") == "hit")
+    t["hits_in_level_window"] = hits_in_window
+    if (
+        cur_tgt < max_tgt
+        and inc > 0
+        and hits_in_window >= min_hits
+        and t.get("level_up_pending") is None
+    ):
+        proposed_tgt = min(max_tgt, cur_tgt + inc)
+        t["level_up_pending"] = {
+            "proposed_level": int(t.get("current_level") or 1) + 1,
+            "proposed_target": round(proposed_tgt, 1),
+            "unlocked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "hits_in_window": hits_in_window,
+            "window_days": win_days,
+        }
+
+    return t
+
+
+async def _load_streaks_doc(force_refresh: bool = False) -> dict[str, Any]:
+    global _streaks_cache, _streaks_cache_ts
+    now = time.time()
+    if not force_refresh and _streaks_cache is not None and (now - _streaks_cache_ts) < _STREAKS_CACHE_TTL_SEC:
+        return dict(_streaks_cache)
+
+    defaults = _default_streaks_doc()
+    try:
+        db = _get_firestore_client()
+        snap = await db.collection(PROFILE_COLLECTION).document("streaks").get()
+        if snap.exists:
+            data = snap.to_dict() or {}
+            merged = {
+                **defaults,
+                **{k: v for k, v in data.items() if k not in ("tracks", "cycle_rules")},
+                "cycle_rules": {**defaults["cycle_rules"], **(data.get("cycle_rules") or {})},
+                "tracks": {
+                    m: {**defaults["tracks"][m], **((data.get("tracks") or {}).get(m) or {})}
+                    for m in VALID_STREAK_METRICS
+                },
+            }
+            _streaks_cache = dict(merged)
+            _streaks_cache_ts = now
+            return merged
+    except Exception as exc:
+        logger.warning("Failed to load user_profile/streaks: %s", exc)
+
+    _streaks_cache = dict(defaults)
+    _streaks_cache_ts = now
+    return defaults
+
+
+async def _save_streaks_doc(doc: dict[str, Any], updated_by: str) -> dict[str, Any]:
+    global _streaks_cache, _streaks_cache_ts
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    doc["updated_at"] = now_iso
+    doc["updated_by"] = updated_by
+    db = _get_firestore_client()
+    await db.collection(PROFILE_COLLECTION).document("streaks").set(doc, merge=True)
+    _streaks_cache = dict(doc)
+    _streaks_cache_ts = time.time()
+    return doc
+
+
+async def _evaluate_and_sync_streaks(
+    include_google_health: bool = True,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Run delta catch-up evaluation up to yesterday + compute live today overlay."""
+    doc = await _load_streaks_doc()
+    today_dt = datetime.now(USER_TZ).date()
+    today_iso = today_dt.isoformat()
+    yesterday_iso = (today_dt - timedelta(days=1)).isoformat()
+    start_14d = (today_dt - timedelta(days=14)).isoformat()
+    start_45d = (today_dt - timedelta(days=45)).isoformat()
+
+    db = _get_firestore_client()
+    # Load checkins (45d for cycle context + pain_types) and glucose_days (14d) and strength_logs (28d)
+    checkins: list[dict[str, Any]] = []
+    async for snap in db.collection(CHECKIN_COLLECTION).where("date", ">=", start_45d).stream():
+        d = snap.to_dict() or {}
+        d.setdefault("date", snap.id)
+        checkins.append(d)
+    checkins_by_day = {str(c.get("date")): c for c in checkins if c.get("date")}
+
+    glucose_by_day: dict[str, dict[str, Any]] = {}
+    async for snap in db.collection(GLUCOSE_COLLECTION).where("date", ">=", start_14d).stream():
+        d = snap.to_dict() or {}
+        d.setdefault("date", snap.id)
+        glucose_by_day[str(d["date"])] = d
+
+    steps_by_day: dict[str, float] = {}
+    if include_google_health:
+        try:
+            steps_fn = getattr(get_steps, "fn", get_steps)
+            st_res = await steps_fn(start_date=start_14d, end_date=today_iso)
+            for k, v in (st_res.get("daily_steps") or {}).items():
+                steps_by_day[k] = float(v)
+        except Exception:
+            pass
+
+    # Build delta date list (yesterday + up to 7 missed days)
+    cycle_rules = doc.get("cycle_rules") or {}
+    tracks = doc.get("tracks") or {}
+    changed = False
+
+    # 1. Steps track
+    st_track = tracks["steps"]
+    if st_track.get("enabled") and steps_by_day:
+        last_ev = st_track.get("last_evaluated_date")
+        if last_ev and last_ev < yesterday_iso:
+            start_ev = max(start_14d, (_parse_date(last_ev).date() + timedelta(days=1)).isoformat())
+        else:
+            start_ev = yesterday_iso
+        eval_dates: list[str] = []
+        cur = _parse_date(start_ev).date()
+        end_d = _parse_date(yesterday_iso).date()
+        while cur <= end_d:
+            eval_dates.append(cur.isoformat())
+            cur += timedelta(days=1)
+        if yesterday_iso not in eval_dates:
+            eval_dates.append(yesterday_iso)
+        tracks["steps"] = _evaluate_daily_track_pure(
+            st_track, "steps", steps_by_day, eval_dates, yesterday_iso, cycle_rules, checkins_by_day, checkins
+        )
+        changed = True
+
+    # 2. CGM TIR track (require >= 180 samples ~65% uptime to count; otherwise unlogged)
+    cgm_track = tracks["cgm_tir"]
+    if cgm_track.get("enabled") and glucose_by_day:
+        cgm_vals: dict[str, float | None] = {}
+        for day_k, gdoc in glucose_by_day.items():
+            if int(gdoc.get("sample_count") or 0) >= 180 and gdoc.get("tir_70_140_pct") is not None:
+                cgm_vals[day_k] = float(gdoc["tir_70_140_pct"])
+            else:
+                cgm_vals[day_k] = None
+        tracks["cgm_tir"] = _evaluate_daily_track_pure(
+            cgm_track, "cgm_tir", cgm_vals, [yesterday_iso], yesterday_iso, cycle_rules, checkins_by_day, checkins
+        )
+        changed = True
+
+    if changed:
+        doc["tracks"] = tracks
+        await _save_streaks_doc(doc, updated_by="auto_eval")
+
+    # Live today overlay (never marks today as miss!)
+    today_overlay: dict[str, dict[str, Any]] = {}
+    for m in VALID_STREAK_METRICS:
+        tr = tracks[m]
+        eff_tgt = _effective_daily_target(today_iso, m, tr, cycle_rules, checkins)
+        val_today: float | None = None
+        if m == "steps":
+            val_today = steps_by_day.get(today_iso)
+        elif m == "cgm_tir" and today_iso in glucose_by_day:
+            val_today = glucose_by_day[today_iso].get("tir_70_140_pct")
+        paused_t, pause_reason = _is_readiness_paused(
+            today_iso, m, tr, cycle_rules, checkins_by_day, checkins
+        )
+        if paused_t:
+            st_today = "paused"
+        elif val_today is not None and val_today >= eff_tgt:
+            st_today = "hit"
+        else:
+            st_today = "pending"
+        today_overlay[m] = {
+            "today_status": st_today,
+            "today_value": round(float(val_today), 1) if val_today is not None else None,
+            "effective_today_target": round(float(eff_tgt), 1),
+            "pause_reason": pause_reason,
+        }
+
+    return doc, today_overlay
+
+
+def _compact_streaks_summary(
+    doc: dict[str, Any], today_overlay: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for m, tr in (doc.get("tracks") or {}).items():
+        if not tr.get("enabled"):
+            continue
+        ov = today_overlay.get(m) or {}
+        up = tr.get("level_up_pending")
+        out[m] = {
+            "lvl": tr.get("current_level"),
+            "tgt": ov.get("effective_today_target", tr.get("current_target")),
+            "cur": tr.get("current_streak"),
+            "best": tr.get("best_streak"),
+            "today": ov.get("today_status", "pending"),
+            "frz": tr.get("freeze_bank"),
+            "up": up.get("proposed_target") if isinstance(up, dict) else None,
+        }
+    return out
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_streaks(include_history: bool = False) -> dict[str, Any]:
+    """
+    Get all Progressive Streak tracks (Steps, CGM TIR 70-140, Weekly Strength, optional Protein),
+    Freeze Shield balances, active menstrual cycle / readiness pause rules, and any pending
+    level-up proposals (e.g., 6,000 -> 7,000 steps after 12/14 rolling days).
+    """
+    _get_verified_token()
+    doc, today_overlay = await _evaluate_and_sync_streaks(include_google_health=True)
+    tracks_out: dict[str, Any] = {}
+    for m, tr in (doc.get("tracks") or {}).items():
+        item = {k: v for k, v in tr.items() if include_history or k != "threshold_history"}
+        item["today"] = today_overlay.get(m)
+        tracks_out[m] = item
+    return {
+        "timezone": USER_TIMEZONE_NAME,
+        "cycle_rules": doc.get("cycle_rules"),
+        "tracks": tracks_out,
+        "updated_at": doc.get("updated_at"),
+        "updated_by": doc.get("updated_by"),
+    }
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+async def update_streak_rules(
+    action: str,
+    metric: str = "steps",
+    custom_target: float | None = None,
+    step_increment: float | None = None,
+    max_target: float | None = None,
+    days_to_level_up: int | None = None,
+    min_hits_to_level_up: int | None = None,
+    max_freeze_bank: int | None = None,
+    menstrual_step_multiplier: float | None = None,
+    menstrual_step_days: list[int] | None = None,
+    menstrual_free_pause_days: list[int] | None = None,
+    joint_pain_pause_threshold: float | None = None,
+    enabled: bool | None = None,
+) -> dict[str, Any]:
+    """
+    Modify Progressive Streak rules, targets, Freeze Shields, or menstrual-cycle adjustments in
+    Firestore (`user_profile/streaks`, synced two-way with the local dashboard).
+    IMPORTANT: ONLY call this tool when the user EXPLICITLY asks to approve a level-up,
+    adjust targets/increments, pause today, grant/spend a Freeze shield, or tune cycle rules.
+
+    Actions:
+      - approve_level_up: accepts pending level-up and appends immutable threshold_history (effective tomorrow)
+      - dismiss_level_up: clears pending proposal and stays at current level
+      - customize: updates target/increment/max/window/freeze cap (target changes effective tomorrow)
+      - customize_cycle_rules: updates menstrual_step_multiplier, menstrual_step_days, menstrual_free_pause_days, joint_pain_pause_threshold
+      - pause_today: adds today (America/Toronto) to free Readiness Pause dates for this track
+      - grant_freeze / spend_freeze: adds or spends 1 Freeze Shield
+      - toggle_enabled: enables or disables a track (e.g. opt-in protein)
+    """
+    _get_verified_token()
+    act = action.strip().lower()
+    if act not in VALID_STREAK_ACTIONS:
+        raise ValueError(f"action must be one of {VALID_STREAK_ACTIONS}.")
+
+    doc = await _load_streaks_doc(force_refresh=True)
+    today_dt = datetime.now(USER_TZ).date()
+    today_iso = today_dt.isoformat()
+    tomorrow_iso = (today_dt + timedelta(days=1)).isoformat()
+
+    if act == "customize_cycle_rules":
+        cr = dict(doc.get("cycle_rules") or {})
+        if menstrual_step_multiplier is not None:
+            m_val = float(menstrual_step_multiplier)
+            if not (0.25 <= m_val <= 1.0):
+                raise ValueError("menstrual_step_multiplier must be between 0.25 and 1.0.")
+            cr["menstrual_step_multiplier"] = round(m_val, 2)
+        if menstrual_step_days is not None:
+            cr["menstrual_step_days"] = sorted({int(d) for d in menstrual_step_days if 1 <= int(d) <= 10})
+        if menstrual_free_pause_days is not None:
+            cr["menstrual_free_pause_days"] = sorted({int(d) for d in menstrual_free_pause_days if 1 <= int(d) <= 10})
+        if joint_pain_pause_threshold is not None:
+            cr["joint_pain_pause_threshold"] = round(max(1.0, min(10.0, float(joint_pain_pause_threshold))), 1)
+        doc["cycle_rules"] = cr
+        await _save_streaks_doc(doc, updated_by="gemini_mcp")
+        return {"ok": True, "action": act, "cycle_rules": cr}
+
+    m = metric.strip().lower()
+    if m not in VALID_STREAK_METRICS:
+        raise ValueError(f"metric must be one of {VALID_STREAK_METRICS}.")
+    tr = dict((doc.get("tracks") or {})[m])
+    history = list(tr.get("threshold_history") or [])
+
+    if act == "approve_level_up":
+        pending = tr.get("level_up_pending")
+        if not isinstance(pending, dict):
+            raise ValueError(f"No pending level-up for track '{m}'.")
+        new_tgt = float(pending["proposed_target"])
+        tr["current_level"] = int(pending["proposed_level"])
+        tr["current_target"] = new_tgt
+        tr["level_up_pending"] = None
+        history.append({"effective_from": tomorrow_iso, "target": new_tgt})
+        tr["threshold_history"] = history
+    elif act == "dismiss_level_up":
+        tr["level_up_pending"] = None
+    elif act == "customize":
+        if custom_target is not None:
+            new_tgt = round(float(custom_target), 1)
+            if new_tgt <= 0:
+                raise ValueError("custom_target must be > 0.")
+            if new_tgt != float(tr.get("current_target") or 0):
+                tr["current_target"] = new_tgt
+                history.append({"effective_from": tomorrow_iso, "target": new_tgt})
+                tr["threshold_history"] = history
+                tr["level_up_pending"] = None
+        if step_increment is not None:
+            tr["step_increment"] = round(max(0.0, float(step_increment)), 1)
+        if max_target is not None:
+            tr["max_target"] = round(max(float(tr["current_target"]), float(max_target)), 1)
+        if days_to_level_up is not None:
+            tr["days_to_level_up"] = max(7, min(60, int(days_to_level_up)))
+        if min_hits_to_level_up is not None:
+            tr["min_hits_to_level_up"] = max(1, min(int(tr["days_to_level_up"]), int(min_hits_to_level_up)))
+        if max_freeze_bank is not None:
+            tr["max_freeze_bank"] = max(0, min(5, int(max_freeze_bank)))
+    elif act == "pause_today":
+        paused = list(tr.get("paused_dates") or [])
+        if today_iso not in paused:
+            paused.append(today_iso)
+        tr["paused_dates"] = paused[-30:]
+    elif act == "grant_freeze":
+        tr["freeze_bank"] = min(int(tr.get("max_freeze_bank") or 2), int(tr.get("freeze_bank") or 0) + 1)
+    elif act == "spend_freeze":
+        tr["freeze_bank"] = max(0, int(tr.get("freeze_bank") or 0) - 1)
+    elif act == "toggle_enabled":
+        tr["enabled"] = bool(enabled) if enabled is not None else not bool(tr.get("enabled"))
+
+    doc["tracks"][m] = tr
+    await _save_streaks_doc(doc, updated_by="gemini_mcp")
+    return {"ok": True, "action": act, "metric": m, "track": tr}
 
 
 class FilterOAuthScopesMiddleware:
