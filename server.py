@@ -12,6 +12,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import math
 import os
@@ -740,12 +741,17 @@ def _get_firestore_client() -> Any:
 mcp = FastMCP(
     name="Google Health Bridge",
     instructions=(
-        "Bridge to the user's Google Health API v4 data and personal Firestore logs: "
-        "read user profile (sex, height, birth year, age, timezone), steps, sleep, heart rate, "
-        "recovery vitals (RHR, respiratory rate, SpO2, HRV), daily energy/TDEE & active zone minutes, "
-        "body composition, hydration, meals, exercises, daily check-ins, mindfulness, strength logs, "
-        "and combined daily cut summaries; log meals, water intake, daily check-ins, mindfulness, "
-        "and strength training sets. Dates use YYYY-MM-DD format."
+        "Personal health bridge to Google Health API v4 and Firestore logs (dates use YYYY-MM-DD). "
+        "Routing guide: "
+        "(1) Combined daily overview: use get_daily_cut_summary for an all-in-one daily view of TDEE, macros, hydration, weight, sleep, recovery vitals, and check-ins. "
+        "(2) Sleep, heart rate & recovery: get_sleep, get_heart_rate, get_daily_hrv, get_recovery_vitals (RHR, HRV, SpO2, respiratory rate). "
+        "(3) Activity, steps & workouts: get_steps, get_daily_energy (TDEE & active zone minutes), get_exercises, and strength training (log_strength_sets, get_strength_logs, delete_strength_log). "
+        "(4) Body & weight: get_body_composition (weight, body fat %). "
+        "(5) Nutrition, meals & hydration: get_meals, log_meal, delete_meals, get_hydration, log_water, delete_hydration_logs. "
+        "(6) FreeStyle Libre CGM & glucose: get_glucose for CGM readings, TIR/TBR/TAR, GMI, fasting glucose, and post-meal glucose spikes. "
+        "(7) Supplements, vitamins & medications: log_supplement_or_med, get_supplement_med_logs, delete_supplement_med_log. "
+        "(8) Progressive streaks: get_streaks and update_streak_rules for steps, CGM TIR, strength, and protein tracks/level-ups. "
+        "(9) Profile, health goals & milestones: get_user_profile and update_user_goals (targets, recomp band, milestones), plus daily check-ins (log_daily_checkin, get_daily_checkins), mindfulness (log_mindfulness_session, get_mindfulness_logs, delete_mindfulness_log), and raw queries (query_health_data_type)."
     ),
     auth=_build_auth_provider(),
 )
@@ -1247,7 +1253,7 @@ async def log_meal(
         )
     if sugar_grams is not None:
         nutrients.append(
-            {"nutrient": "TOTAL_SUGARS", "quantity": {"grams": round(float(sugar_grams), 1)}}
+            {"nutrient": "SUGAR", "quantity": {"grams": round(float(sugar_grams), 1)}}
         )
     if nutrients:
         nutrition_log["nutrients"] = nutrients
@@ -3147,8 +3153,26 @@ async def log_supplement_or_med(
         raise ValueError("items must be a non-empty list of supplement/medication objects.")
 
     if taken_at:
-        dt = datetime.fromisoformat(taken_at.replace("Z", "+00:00"))
-        dt = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        raw_taken = taken_at.strip()
+        time_match = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", raw_taken)
+        if time_match:
+            hour = int(time_match.group(1))
+            minute = int(time_match.group(2))
+            second = int(time_match.group(3) or 0)
+            base_date = _parse_date(date).date() if date else datetime.now(USER_TZ).date()
+            local_dt = datetime(
+                base_date.year,
+                base_date.month,
+                base_date.day,
+                hour,
+                minute,
+                second,
+                tzinfo=USER_TZ,
+            )
+            dt = local_dt.astimezone(timezone.utc)
+        else:
+            dt = datetime.fromisoformat(raw_taken.replace("Z", "+00:00"))
+            dt = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     else:
         dt = datetime.now(timezone.utc)
 
@@ -4243,45 +4267,151 @@ class FilterOAuthScopesMiddleware:
     """
     Raw ASGI middleware that strips client-internal scopes (such as Gemini's
     ACCESS_VIEW_MANAGE_MCP_CONTENT, SHARE_THROUGH_MCP_CONVERSATION_INFO,
-    TRIGGER_TOOLS_AND_FUNCTION) from /authorize before FastMCP's GoogleProvider
-    validates and forwards them to Google OAuth.
+    TRIGGER_TOOLS_AND_FUNCTION) from /authorize query params, /token form bodies,
+    and /register JSON bodies before FastMCP's GoogleProvider validates and
+    forwards them to Google OAuth.
     """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
         self.allowed_scopes = set(HEALTH_SCOPES)
 
+    def _filter_scope_value(self, value: str) -> tuple[str, bool]:
+        tokens = value.split()
+        if tokens and all(s in self.allowed_scopes for s in tokens):
+            return value, False
+        filtered = [s for s in tokens if s in self.allowed_scopes]
+        if not filtered:
+            filtered = list(HEALTH_SCOPES)
+        new_value = " ".join(filtered)
+        return new_value, (new_value != value)
+
+    @staticmethod
+    def _with_updated_content_length(scope: Scope, new_length: int) -> Scope:
+        new_scope = dict(scope)
+        headers = list(scope.get("headers", []))
+        updated_headers: list[tuple[bytes, bytes]] = []
+        found = False
+        for k, v in headers:
+            if k.lower() == b"content-length":
+                updated_headers.append((k, str(new_length).encode("ascii")))
+                found = True
+            else:
+                updated_headers.append((k, v))
+        if not found:
+            updated_headers.append((b"content-length", str(new_length).encode("ascii")))
+        new_scope["headers"] = updated_headers
+        return new_scope
+
+    @staticmethod
+    async def _buffer_body(receive: Receive) -> tuple[bytes, list[dict[str, Any]]]:
+        chunks: list[bytes] = []
+        trailing: list[dict[str, Any]] = []
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                trailing.append(message)
+                break
+            chunk = message.get("body", b"")
+            if chunk:
+                chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        return b"".join(chunks), trailing
+
+    @staticmethod
+    def _make_replay_receive(
+        body: bytes, trailing: list[dict[str, Any]], original_receive: Receive
+    ) -> Receive:
+        body_sent = False
+        trailing_iter = iter(trailing)
+
+        async def replay_receive() -> Any:
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            try:
+                return next(trailing_iter)
+            except StopIteration:
+                return await original_receive()
+
+        return replay_receive
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope.get("path") == "/authorize":
-            qs = scope.get("query_string", b"").decode("utf-8", errors="ignore")
-            params = parse_qsl(qs, keep_blank_values=True)
-            updated_params: list[tuple[str, str]] = []
-            changed = False
+        if scope["type"] == "http":
+            path = scope.get("path")
+            method = str(scope.get("method", "")).upper()
 
-            for key, value in params:
-                if key == "scope":
-                    filtered = [s for s in value.split() if s in self.allowed_scopes]
-                    if not filtered:
-                        filtered = list(HEALTH_SCOPES)
-                    new_value = " ".join(filtered)
-                    if new_value != value:
-                        changed = True
-                    updated_params.append((key, new_value))
-                else:
-                    updated_params.append((key, value))
+            if path == "/authorize":
+                qs = scope.get("query_string", b"").decode("utf-8", errors="ignore")
+                params = parse_qsl(qs, keep_blank_values=True)
+                updated_params: list[tuple[str, str]] = []
+                changed = False
 
-            if changed:
-                scope = dict(scope)
-                scope["query_string"] = urlencode(updated_params).encode("utf-8")
+                for key, value in params:
+                    if key == "scope":
+                        new_value, item_changed = self._filter_scope_value(value)
+                        if item_changed:
+                            changed = True
+                        updated_params.append((key, new_value))
+                    else:
+                        updated_params.append((key, value))
+
+                if changed:
+                    scope = dict(scope)
+                    scope["query_string"] = urlencode(updated_params).encode("utf-8")
+
+            elif path == "/token" and method == "POST":
+                raw_body, trailing = await self._buffer_body(receive)
+                body_to_send = raw_body
+                if raw_body:
+                    body_str = raw_body.decode("utf-8", errors="ignore")
+                    params = parse_qsl(body_str, keep_blank_values=True)
+                    updated_params = []
+                    changed = False
+                    for key, value in params:
+                        if key == "scope":
+                            new_value, item_changed = self._filter_scope_value(value)
+                            if item_changed:
+                                changed = True
+                            updated_params.append((key, new_value))
+                        else:
+                            updated_params.append((key, value))
+                    if changed:
+                        body_to_send = urlencode(updated_params).encode("utf-8")
+                        scope = self._with_updated_content_length(scope, len(body_to_send))
+                receive = self._make_replay_receive(body_to_send, trailing, receive)
+
+            elif path == "/register" and method == "POST":
+                raw_body, trailing = await self._buffer_body(receive)
+                body_to_send = raw_body
+                if raw_body:
+                    try:
+                        payload = json.loads(raw_body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        payload = None
+                    if isinstance(payload, dict) and isinstance(payload.get("scope"), str):
+                        new_scope, changed = self._filter_scope_value(payload["scope"])
+                        if changed:
+                            payload["scope"] = new_scope
+                            body_to_send = json.dumps(payload).encode("utf-8")
+                            scope = self._with_updated_content_length(scope, len(body_to_send))
+                receive = self._make_replay_receive(body_to_send, trailing, receive)
 
         await self.app(scope, receive, send)
 
 
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "8080"))
-    app = mcp.http_app(
+def _create_http_app() -> Any:
+    return mcp.http_app(
         path="/mcp",
         stateless_http=True,
+        json_response=True,
         middleware=[Middleware(FilterOAuthScopesMiddleware)],
     )
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    app = _create_http_app()
     uvicorn.run(app, host="0.0.0.0", port=port)

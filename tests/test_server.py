@@ -862,5 +862,279 @@ class TestProgressiveStreaksAndCron(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestP1P2Fixes(unittest.TestCase):
+    def test_fastmcp_instructions_cover_all_domains(self):
+        instructions = (
+            getattr(server.mcp, "instructions", None)
+            or getattr(server.mcp, "kwargs", {}).get("instructions", "")
+        )
+        lower = instructions.lower()
+        for expected in [
+            "sleep",
+            "steps",
+            "workouts",
+            "heart rate",
+            "hrv",
+            "body",
+            "weight",
+            "nutrition",
+            "meals",
+            "hydration",
+            "freestyle libre",
+            "cgm",
+            "glucose",
+            "spikes",
+            "supplements",
+            "vitamins",
+            "medications",
+            "progressive streaks",
+            "goals",
+            "milestones",
+            "get_daily_cut_summary",
+            "get_glucose",
+            "get_streaks",
+            "log_supplement_or_med",
+        ]:
+            self.assertIn(expected, lower, f"Missing {expected!r} in FastMCP instructions")
+
+    def test_http_app_uses_stateless_http_and_json_response(self):
+        with patch.object(server.mcp, "http_app", return_value="fake-app") as mock_http_app:
+            result = server._create_http_app()
+        self.assertEqual(result, "fake-app")
+        mock_http_app.assert_called_once()
+        _, kwargs = mock_http_app.call_args
+        self.assertEqual(kwargs.get("path"), "/mcp")
+        self.assertTrue(kwargs.get("stateless_http"))
+        self.assertTrue(kwargs.get("json_response"))
+        middleware = kwargs.get("middleware") or []
+        self.assertEqual(len(middleware), 1)
+        self.assertIs(middleware[0].cls, server.FilterOAuthScopesMiddleware)
+
+    def test_filter_oauth_scopes_middleware_authorize_token_and_register(self):
+        async def _invoke(scope: dict, chunks: list[bytes]) -> tuple[dict, bytes]:
+            captured: dict[str, object] = {}
+
+            async def inner_app(s, r, _send):
+                captured["scope"] = s
+                body_parts: list[bytes] = []
+                while True:
+                    msg = await r()
+                    if msg.get("type") != "http.request":
+                        break
+                    body_parts.append(msg.get("body", b""))
+                    if not msg.get("more_body", False):
+                        break
+                captured["body"] = b"".join(body_parts)
+
+            mw = server.FilterOAuthScopesMiddleware(inner_app)
+            idx = 0
+
+            async def receive():
+                nonlocal idx
+                if idx < len(chunks):
+                    chunk = chunks[idx]
+                    idx += 1
+                    return {
+                        "type": "http.request",
+                        "body": chunk,
+                        "more_body": idx < len(chunks),
+                    }
+                return {"type": "http.disconnect"}
+
+            async def send(_msg):
+                pass
+
+            await mw(scope, receive, send)
+            return captured["scope"], captured["body"]
+
+        async def _run():
+            # 1) /authorize query string strips Gemini internal scopes
+            auth_scope = {
+                "type": "http",
+                "method": "GET",
+                "path": "/authorize",
+                "query_string": (
+                    b"client_id=abc&scope=openid+ACCESS_VIEW_MANAGE_MCP_CONTENT+"
+                    b"SHARE_THROUGH_MCP_CONVERSATION_INFO"
+                ),
+                "headers": [],
+            }
+            out_scope, _ = await _invoke(auth_scope, [b""])
+            self.assertEqual(out_scope["query_string"], b"client_id=abc&scope=openid")
+
+            # 2) /token form body strips internal scopes (multi-chunk) and updates content-length
+            token_raw = (
+                b"grant_type=refresh_token&refresh_token=r1&"
+                b"scope=openid+ACCESS_VIEW_MANAGE_MCP_CONTENT+TRIGGER_TOOLS_AND_FUNCTION"
+            )
+            token_scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/token",
+                "query_string": b"",
+                "headers": [(b"content-length", str(len(token_raw)).encode("ascii"))],
+            }
+            out_scope, out_body = await _invoke(token_scope, [token_raw[:25], token_raw[25:]])
+            self.assertEqual(
+                out_body,
+                b"grant_type=refresh_token&refresh_token=r1&scope=openid",
+            )
+            cl_headers = [v for k, v in out_scope["headers"] if k.lower() == b"content-length"]
+            self.assertEqual(cl_headers, [str(len(out_body)).encode("ascii")])
+
+            # 3) /token without invalid scopes preserves raw body untouched
+            clean_token_raw = b"grant_type=authorization_code&code=xyz&scope=openid"
+            clean_token_scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/token",
+                "query_string": b"",
+                "headers": [(b"content-length", str(len(clean_token_raw)).encode("ascii"))],
+            }
+            _, out_body = await _invoke(clean_token_scope, [clean_token_raw])
+            self.assertEqual(out_body, clean_token_raw)
+
+            # 4) /register JSON body strips internal scopes and updates content-length
+            reg_payload = {
+                "client_name": "Gemini",
+                "scope": "openid ACCESS_VIEW_MANAGE_MCP_CONTENT SHARE_THROUGH_MCP_CONVERSATION_INFO",
+            }
+            reg_raw = json.dumps(reg_payload).encode("utf-8")
+            reg_scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/register",
+                "query_string": b"",
+                "headers": [(b"content-length", str(len(reg_raw)).encode("ascii"))],
+            }
+            out_scope, out_body = await _invoke(reg_scope, [reg_raw])
+            parsed = json.loads(out_body.decode("utf-8"))
+            self.assertEqual(parsed["scope"], "openid")
+            cl_headers = [v for k, v in out_scope["headers"] if k.lower() == b"content-length"]
+            self.assertEqual(cl_headers, [str(len(out_body)).encode("ascii")])
+
+            # 5) /register with ONLY invalid scopes falls back to HEALTH_SCOPES
+            reg_only_bad = json.dumps(
+                {"client_name": "Gemini", "scope": "ACCESS_VIEW_MANAGE_MCP_CONTENT"}
+            ).encode("utf-8")
+            out_scope, out_body = await _invoke(
+                {"type": "http", "method": "POST", "path": "/register", "headers": []},
+                [reg_only_bad],
+            )
+            self.assertEqual(
+                json.loads(out_body.decode("utf-8"))["scope"],
+                " ".join(server.HEALTH_SCOPES),
+            )
+
+            # 6) /register without invalid scopes (or malformed JSON) preserves raw body untouched
+            reg_clean = b'{"client_name": "Gemini",   "scope": "openid"}'
+            _, out_body = await _invoke(
+                {"type": "http", "method": "POST", "path": "/register", "headers": []},
+                [reg_clean],
+            )
+            self.assertEqual(out_body, reg_clean)
+
+            reg_bad_json = b"{not-json"
+            _, out_body = await _invoke(
+                {"type": "http", "method": "POST", "path": "/register", "headers": []},
+                [reg_bad_json],
+            )
+            self.assertEqual(out_body, reg_bad_json)
+
+        asyncio.run(_run())
+
+    def test_log_meal_uses_sugar_nutrient_key_not_total_sugars(self):
+        async def _run():
+            captured = {}
+
+            async def _fake_create(data_type: str, payload: dict):
+                captured["data_type"] = data_type
+                captured["payload"] = payload
+                return {"name": "users/me/dataPoints/1", **payload}
+
+            with patch.object(server, "_create_data_point", new=_fake_create):
+                res = await server.log_meal(
+                    food_name="Apple",
+                    calories_kcal=95,
+                    meal_type="SNACK",
+                    protein_grams=0.5,
+                    carbs_grams=25.0,
+                    fat_grams=0.3,
+                    fiber_grams=4.4,
+                    sugar_grams=19.0,
+                    eaten_at="2026-06-15T12:00:00Z",
+                )
+
+            self.assertEqual(res["status"], "logged")
+            self.assertEqual(captured["data_type"], "nutrition-log")
+            nutrients = captured["payload"]["nutritionLog"]["nutrients"]
+            by_key = {n["nutrient"]: n["quantity"]["grams"] for n in nutrients}
+            self.assertNotIn("TOTAL_SUGARS", by_key)
+            self.assertEqual(by_key["SUGAR"], 19.0)
+            self.assertEqual(by_key["PROTEIN"], 0.5)
+            self.assertEqual(by_key["DIETARY_FIBER"], 4.4)
+
+        asyncio.run(_run())
+
+    def test_log_supplement_or_med_accepts_bare_hh_mm_and_iso8601(self):
+        async def _run():
+            added_docs: list[dict] = []
+
+            class _AddCol:
+                async def add(self, doc: dict):
+                    added_docs.append(dict(doc))
+                    ref = MagicMock()
+                    ref.id = f"doc-{len(added_docs)}"
+                    return (None, ref)
+
+            fake_db = MagicMock()
+            fake_db.collection = MagicMock(return_value=_AddCol())
+
+            with (
+                patch.object(server, "_get_verified_token", return_value="tok"),
+                patch.object(server, "_get_firestore_client", return_value=fake_db),
+            ):
+                # 1) Bare HH:MM combines with today's date in USER_TZ
+                res_hhmm = await server.log_supplement_or_med(
+                    items=[{"name": "Creatine", "dose": 5, "unit": "g"}],
+                    taken_at="09:48",
+                )
+                today_tz = datetime.now(server.USER_TZ).date()
+                expected_utc = datetime(
+                    today_tz.year, today_tz.month, today_tz.day, 9, 48, 0, tzinfo=server.USER_TZ
+                ).astimezone(timezone.utc)
+                self.assertEqual(res_hhmm["status"], "logged")
+                self.assertEqual(res_hhmm["date"], today_tz.isoformat())
+                self.assertEqual(
+                    res_hhmm["entries"][0]["taken_at"],
+                    expected_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+
+                # 2) Bare HH:MM:SS with explicit date (EDT = UTC-4 in America/Toronto)
+                res_hhmmss = await server.log_supplement_or_med(
+                    items=[{"name": "Vitamin D3", "dose": 2000, "unit": "IU"}],
+                    date="2026-06-15",
+                    taken_at="09:48:30",
+                )
+                self.assertEqual(res_hhmmss["date"], "2026-06-15")
+                self.assertEqual(res_hhmmss["entries"][0]["taken_at"], "2026-06-15T13:48:30Z")
+
+                # 3) Full ISO-8601 timestamps continue working identically
+                res_iso = await server.log_supplement_or_med(
+                    items=[{"name": "Magnesium", "dose": 400, "unit": "mg"}],
+                    taken_at="2026-06-15T14:00:00Z",
+                )
+                self.assertEqual(res_iso["entries"][0]["taken_at"], "2026-06-15T14:00:00Z")
+
+                # 4) Invalid string still raises ValueError
+                with self.assertRaises(ValueError):
+                    await server.log_supplement_or_med(
+                        items=[{"name": "Zinc"}],
+                        taken_at="not-a-time",
+                    )
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
